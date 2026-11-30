@@ -1,111 +1,231 @@
 import { Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import { prisma } from '../config/database';
 import { env } from '../config/env';
+import { withSystemTx, withTenantTx } from '../config/database';
 import { AuthRequest } from '../middleware/auth';
+
+const DEMO_PASSWORDS: Record<string, string> = {
+  'admin@medicore.os': 'admin123',
+  'doctor@medicore.os': 'doctor123',
+  'reception@medicore.os': 'reception123',
+  'nurse@medicore.os': 'nurse123',
+  'billing@medicore.os': 'billing123',
+  'tpa@medicore.os': 'tpa123',
+  'radiologist@medicore.os': 'radio123',
+  'radtech@medicore.os': 'radtech123',
+  'pos@medicore.os': 'pos123',
+  'storemanager@medicore.os': 'store123',
+};
 
 export const login = async (req: Request, res: Response) => {
   try {
-    const { email, password, hospitalCode } = req.body;
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const password = String(req.body?.password || '');
+    const subdomain = String(req.body?.tenantSubdomain || req.body?.hospitalCode || 'medicore')
+      .trim()
+      .toLowerCase();
 
-    if (!email || !password || !hospitalCode) {
-      return res.status(400).json({ error: 'Email, password and hospital code are required' });
+    if (!email || !password) {
+      return res.status(400).json({ error: 'Email and password are required' });
     }
 
-    // Find hospital
-    const hospital = await prisma.hospital.findUnique({
-      where: { code: hospitalCode },
-      select: { id: true, name: true, isActive: true, modules: true, subscriptionExpires: true }
+    const authResult = await withSystemTx(async (client) => {
+      const userRes = await client.query<{
+        id: string;
+        email: string;
+        full_name: string;
+        password_hash: string | null;
+        status: string;
+      }>(
+        `SELECT id, email::text, full_name, password_hash, status
+         FROM hms.app_users
+         WHERE email = $1 AND deleted_at IS NULL`,
+        [email],
+      );
+
+      const appUser = userRes.rows[0];
+      if (!appUser || appUser.status !== 'active') {
+        return { error: 'Invalid credentials', status: 401 as const };
+      }
+
+      const validPassword = appUser.password_hash
+        ? await bcrypt.compare(password, appUser.password_hash)
+        : DEMO_PASSWORDS[email] === password;
+
+      if (!validPassword) {
+        return { error: 'Invalid credentials', status: 401 as const };
+      }
+
+      const memberRes = await client.query<{
+        membership_id: string;
+        tenant_id: string;
+        tenant_name: string;
+        subdomain: string;
+        tenant_status: string;
+      }>(
+        `SELECT tm.id AS membership_id,
+                t.id AS tenant_id,
+                t.name AS tenant_name,
+                t.subdomain::text AS subdomain,
+                t.status AS tenant_status
+         FROM hms.tenant_memberships tm
+         JOIN hms.tenants t ON t.id = tm.tenant_id
+         WHERE tm.user_id = $1
+           AND tm.status = 'active'
+           AND tm.deleted_at IS NULL
+           AND t.deleted_at IS NULL
+           AND ($2 = '' OR lower(t.subdomain::text) = $2)
+         ORDER BY tm.created_at ASC
+         LIMIT 1`,
+        [appUser.id, subdomain],
+      );
+
+      const member = memberRes.rows[0];
+      if (!member) {
+        return { error: 'No active hospital membership found for this user', status: 403 as const };
+      }
+      if (member.tenant_status === 'suspended') {
+        return { error: `${member.tenant_name} is currently suspended`, status: 403 as const };
+      }
+
+      return { appUser, member };
     });
 
-    if (!hospital || !hospital.isActive) {
-      return res.status(401).json({ error: 'Hospital not found or inactive' });
+    if ('error' in authResult) {
+      return res.status(authResult.status).json({ error: authResult.error });
     }
 
-    // Check subscription
-    if (hospital.subscriptionExpires && new Date() > hospital.subscriptionExpires) {
-      return res.status(403).json({ error: 'Hospital subscription has expired' });
-    }
+    const { appUser, member } = authResult;
 
-    // Find user
-    const user = await prisma.user.findUnique({
-      where: { hospitalId_email: { hospitalId: hospital.id, email } },
-      select: { id: true, name: true, email: true, role: true, passwordHash: true, isActive: true, hospitalId: true }
-    });
+    const details = await withTenantTx(
+      {
+        tenantId: member.tenant_id,
+        membershipId: member.membership_id,
+        userId: appUser.id,
+      },
+      async (client) => {
+        const rolesRes = await client.query<{ key: string; name: string; is_primary: boolean }>(
+          `SELECT r.key, r.name, mr.is_primary
+           FROM hms.membership_roles mr
+           JOIN hms.roles r ON r.tenant_id = mr.tenant_id AND r.id = mr.role_id
+           WHERE mr.membership_id = $1 AND r.deleted_at IS NULL
+           ORDER BY mr.is_primary DESC, r.name ASC`,
+          [member.membership_id],
+        );
 
-    if (!user || !user.isActive) {
-      return res.status(401).json({ error: 'Invalid credentials' });
-    }
+        const modRes = await client.query<{ module_key: string; enabled: boolean }>(
+          'SELECT module_key, enabled FROM hms.tenant_modules',
+        );
 
-    // Check password
-    const validPassword = await bcrypt.compare(password, user.passwordHash);
-    if (!validPassword) {
-      return res.status(401).json({ error: 'Invalid credentials' });
-    }
+        const roles = rolesRes.rows.map((r) => r.key);
+        const activeRole = rolesRes.rows[0]?.key || 'receptionist';
+        const activeRoleName = rolesRes.rows[0]?.name || activeRole;
 
-    // Generate token
-    const token = jwt.sign(
-      { id: user.id, hospitalId: user.hospitalId, role: user.role },
-      env.JWT_SECRET,
-      { expiresIn: env.JWT_EXPIRES_IN } as any
+        await client.query(
+          `UPDATE hms.tenant_memberships SET last_login = now() WHERE id = $1`,
+          [member.membership_id],
+        );
+
+        await client.query(
+          `INSERT INTO hms.audit_records (
+            tenant_id, membership_id, user_name_snapshot, acted_as_role,
+            action, module, record_type, record_id, ip, user_agent
+          ) VALUES ($1, $2, $3, $4, 'login', 'admin', 'Session', $5, $6, $7)`,
+          [
+            member.tenant_id,
+            member.membership_id,
+            appUser.full_name,
+            activeRoleName,
+            appUser.id,
+            req.ip || '',
+            req.headers['user-agent'] || '',
+          ],
+        );
+
+        const modules: Record<string, boolean> = {};
+        for (const m of modRes.rows) {
+          modules[m.module_key] = m.enabled;
+        }
+
+        return { roles, activeRole, activeRoleName, modules };
+      },
     );
 
-    // Log audit
-    await prisma.auditLog.create({
-      data: {
-        hospitalId: hospital.id,
-        userId: user.id,
-        action: 'login',
-        module: 'auth',
-        details: { email, ip: req.ip }
-      }
-    });
+    const token = jwt.sign(
+      {
+        userId: appUser.id,
+        tenantId: member.tenant_id,
+        membershipId: member.membership_id,
+        email: appUser.email,
+        name: appUser.full_name,
+        roles: details.roles,
+        activeRole: details.activeRole,
+        actedAsRole: details.activeRoleName,
+      },
+      env.JWT_SECRET,
+      { expiresIn: env.JWT_EXPIRES_IN } as jwt.SignOptions,
+    );
 
-    res.json({
+    return res.json({
       token,
       user: {
-        id: user.id,
-        name: user.name,
-        email: user.email,
-        role: user.role,
-        hospitalId: user.hospitalId,
-        hospitalName: hospital.name,
-        modules: hospital.modules,
-      }
+        id: appUser.id,
+        membershipId: member.membership_id,
+        name: appUser.full_name,
+        email: appUser.email,
+        role: details.activeRole,
+        roles: details.roles,
+        actedAsRole: details.activeRole,
+        tenantId: member.tenant_id,
+        hospitalName: member.tenant_name,
+        subdomain: member.subdomain,
+        modules: details.modules,
+      },
     });
   } catch (error) {
     console.error('Login error:', error);
-    res.status(500).json({ error: 'Server error' });
+    return res.status(500).json({ error: 'Authentication failed' });
   }
 };
 
 export const getMe = async (req: AuthRequest, res: Response) => {
   try {
-    const user = await prisma.user.findUnique({
-      where: { id: req.user!.id },
-      select: {
-        id: true, name: true, email: true, role: true, department: true,
-        hospital: {
-          select: { id: true, name: true, code: true, modules: true, logoUrl: true }
-        }
-      }
-    });
+    const u = req.user!;
+    const data = await withTenantTx(
+      { tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId },
+      async (client) => {
+        const profile = await client.query(
+          'SELECT legal_name, uid_prefix, invoice_prefix, gstin, city, state FROM hms.hospital_profiles LIMIT 1',
+        );
+        const mods = await client.query<{ module_key: string; enabled: boolean }>(
+          'SELECT module_key, enabled FROM hms.tenant_modules',
+        );
+        const modules: Record<string, boolean> = {};
+        for (const m of mods.rows) modules[m.module_key] = m.enabled;
 
-    res.json(user);
+        return {
+          user: {
+            id: u.userId,
+            membershipId: u.membershipId,
+            name: u.name,
+            email: u.email,
+            role: u.activeRole,
+            roles: u.roles,
+            tenantId: u.tenantId,
+          },
+          hospital: profile.rows[0] ?? null,
+          modules,
+        };
+      },
+    );
+    return res.json(data);
   } catch (error) {
-    res.status(500).json({ error: 'Server error' });
+    console.error('getMe error:', error);
+    return res.status(500).json({ error: 'Server error' });
   }
 };
 
-export const logout = async (req: AuthRequest, res: Response) => {
-  await prisma.auditLog.create({
-    data: {
-      hospitalId: req.user!.hospitalId,
-      userId: req.user!.id,
-      action: 'logout',
-      module: 'auth',
-    }
-  });
-  res.json({ message: 'Logged out successfully' });
+export const logout = async (_req: AuthRequest, res: Response) => {
+  return res.json({ ok: true });
 };

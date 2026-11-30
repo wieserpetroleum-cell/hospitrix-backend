@@ -1,14 +1,14 @@
 import { Router } from 'express';
-import { authenticate, requireRole } from '../middleware/auth';
+import { authenticate, requirePermission } from '../middleware/auth';
 import { getPatients, getPatient, createPatient, updatePatient } from '../controllers/patients.controller';
 
 const router = Router();
-
 router.use(authenticate);
 
-router.get('/', getPatients);
-router.get('/:uid', getPatient);
-router.post('/', requireRole(['admin', 'doctor', 'receptionist', 'nurse']), createPatient);
-router.put('/:uid', requireRole(['admin', 'doctor', 'receptionist']), updatePatient);
+router.get('/', requirePermission('patient', 'view'), getPatients);
+router.get('/:uid', requirePermission('patient', 'view'), getPatient);
+router.post('/', requirePermission('patient', 'create'), createPatient);
+router.put('/:uid', requirePermission('patient', 'edit'), updatePatient);
+router.patch('/:uid', requirePermission('patient', 'edit'), updatePatient);
 
 export default router;

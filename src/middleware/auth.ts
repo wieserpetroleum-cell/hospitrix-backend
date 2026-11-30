@@ -1,16 +1,21 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { env } from '../config/env';
-import { prisma } from '../config/database';
+import { withTenantTx } from '../config/database';
+
+export interface AuthUserPayload {
+  userId: string;
+  tenantId: string;
+  membershipId: string;
+  email: string;
+  name: string;
+  roles: string[];
+  activeRole: string;
+  actedAsRole: string;
+}
 
 export interface AuthRequest extends Request {
-  user?: {
-    id: string;
-    hospitalId: string;
-    role: string;
-    name: string;
-    email: string;
-  };
+  user?: AuthUserPayload;
 }
 
 export const authenticate = async (req: AuthRequest, res: Response, next: NextFunction) => {
@@ -18,45 +23,83 @@ export const authenticate = async (req: AuthRequest, res: Response, next: NextFu
     const token = req.headers.authorization?.split(' ')[1];
     if (!token) return res.status(401).json({ error: 'No token provided' });
 
-    const decoded = jwt.verify(token, env.JWT_SECRET) as any;
+    const decoded = jwt.verify(token, env.JWT_SECRET) as AuthUserPayload;
+    if (!decoded?.userId || !decoded?.tenantId || !decoded?.membershipId) {
+      return res.status(401).json({ error: 'Invalid token payload' });
+    }
 
-    const user = await prisma.user.findUnique({
-      where: { id: decoded.id },
-      select: { id: true, hospitalId: true, role: true, name: true, email: true, isActive: true }
-    });
-
-    if (!user || !user.isActive) return res.status(401).json({ error: 'User not found or inactive' });
-
-    req.user = user;
+    req.user = decoded;
     next();
-  } catch (error) {
-    return res.status(401).json({ error: 'Invalid token' });
+  } catch {
+    return res.status(401).json({ error: 'Invalid or expired token' });
   }
 };
 
-export const requireRole = (roles: string[]) => {
+export const requireRole = (allowedRoles: string[]) => {
   return (req: AuthRequest, res: Response, next: NextFunction) => {
     if (!req.user) return res.status(401).json({ error: 'Unauthorized' });
-    if (!roles.includes(req.user.role)) {
-      return res.status(403).json({ error: 'Insufficient permissions' });
+    const has = req.user.roles.some((r) => allowedRoles.includes(r));
+    if (!has) {
+      return res.status(403).json({ error: 'Insufficient role permissions' });
     }
     next();
   };
 };
 
-export const checkModule = (module: string) => {
+export const requirePermission = (moduleName: string, action: string) => {
   return async (req: AuthRequest, res: Response, next: NextFunction) => {
     if (!req.user) return res.status(401).json({ error: 'Unauthorized' });
-
-    const hospital = await prisma.hospital.findUnique({
-      where: { id: req.user.hospitalId },
-      select: { modules: true }
-    });
-
-    const modules = hospital?.modules as Record<string, boolean>;
-    if (!modules?.[module]) {
-      return res.status(403).json({ error: `Module '${module}' is not enabled for your hospital` });
+    try {
+      const allowed = await withTenantTx(
+        {
+          tenantId: req.user.tenantId,
+          membershipId: req.user.membershipId,
+          userId: req.user.userId,
+        },
+        async (client) => {
+          const r = await client.query<{ ok: boolean }>(
+            'SELECT app.has_permission($1, $2) AS ok',
+            [moduleName, action],
+          );
+          return Boolean(r.rows[0]?.ok);
+        },
+      );
+      if (!allowed) {
+        return res.status(403).json({ error: `Permission denied: ${moduleName}:${action}` });
+      }
+      next();
+    } catch (err) {
+      console.error('Permission check error:', err);
+      return res.status(500).json({ error: 'Authorization check failed' });
     }
-    next();
+  };
+};
+
+export const checkModule = (moduleKey: string) => {
+  return async (req: AuthRequest, res: Response, next: NextFunction) => {
+    if (!req.user) return res.status(401).json({ error: 'Unauthorized' });
+    try {
+      const enabled = await withTenantTx(
+        {
+          tenantId: req.user.tenantId,
+          membershipId: req.user.membershipId,
+          userId: req.user.userId,
+        },
+        async (client) => {
+          const r = await client.query<{ enabled: boolean }>(
+            'SELECT enabled FROM hms.tenant_modules WHERE module_key = $1',
+            [moduleKey],
+          );
+          return Boolean(r.rows[0]?.enabled);
+        },
+      );
+      if (!enabled) {
+        return res.status(403).json({ error: `Module '${moduleKey}' is disabled for this hospital` });
+      }
+      next();
+    } catch (err) {
+      console.error('Module check error:', err);
+      return res.status(500).json({ error: 'Module check failed' });
+    }
   };
 };

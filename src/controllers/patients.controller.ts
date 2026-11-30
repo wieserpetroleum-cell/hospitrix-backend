@@ -1,92 +1,274 @@
 import { Response } from 'express';
-import { prisma } from '../config/database';
 import { AuthRequest } from '../middleware/auth';
+import { withTenantTx } from '../config/database';
+
+const ALLOWED_PAGE_SIZES = new Set([25, 50, 100, 150]);
+
+function parsePagination(query: Record<string, unknown>) {
+  const page = Math.max(1, Number(query.page) || 1);
+  const rawSize = Number(query.pageSize || query.limit) || 25;
+  const pageSize = ALLOWED_PAGE_SIZES.has(rawSize) ? rawSize : Math.min(150, Math.max(1, rawSize));
+  return { page, pageSize, offset: (page - 1) * pageSize };
+}
 
 export const getPatients = async (req: AuthRequest, res: Response) => {
   try {
-    const { search, page = '1', limit = '20' } = req.query;
-    const hospitalId = req.user!.hospitalId;
-    const skip = (parseInt(page as string) - 1) * parseInt(limit as string);
+    const u = req.user!;
+    const { page, pageSize, offset } = parsePagination(req.query as Record<string, unknown>);
+    const search = String(req.query.search || '').trim();
+    const sex = String(req.query.sex || '').trim();
+    const regType = String(req.query.type || '').trim();
 
-    const where: any = { hospitalId };
-    if (search) {
-      where.OR = [
-        { name: { contains: search as string, mode: 'insensitive' } },
-        { uid: { contains: search as string, mode: 'insensitive' } },
-        { phone: { contains: search as string } },
-      ];
-    }
+    const data = await withTenantTx(
+      { tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId },
+      async (client) => {
+        const where: string[] = ['p.deleted_at IS NULL'];
+        const params: unknown[] = [];
 
-    const [patients, total] = await Promise.all([
-      prisma.patient.findMany({
-        where,
-        skip,
-        take: parseInt(limit as string),
-        orderBy: { createdAt: 'desc' },
-      }),
-      prisma.patient.count({ where }),
-    ]);
+        if (search) {
+          params.push(`%${search}%`);
+          const idx = params.length;
+          where.push(`(p.full_name ILIKE $${idx} OR p.uid ILIKE $${idx} OR p.mobile ILIKE $${idx})`);
+        }
+        if (sex && sex !== 'all') {
+          params.push(sex);
+          where.push(`p.sex = $${params.length}`);
+        }
+        if (regType && regType !== 'all') {
+          params.push(regType);
+          where.push(`p.registration_type = $${params.length}`);
+        }
 
-    res.json({ patients, total, page: parseInt(page as string), limit: parseInt(limit as string) });
+        const whereSql = where.join(' AND ');
+        const countRes = await client.query<{ total: string }>(
+          `SELECT count(*) AS total FROM hms.patients p WHERE ${whereSql}`,
+          params,
+        );
+
+        params.push(pageSize, offset);
+        const listRes = await client.query(
+          `SELECT p.id, p.uid, p.first_name, p.last_name, p.full_name, p.sex, p.dob,
+                  p.blood_group, p.mobile, p.email, p.registration_type, p.is_emergency,
+                  p.regularization_pending, p.registered_at
+           FROM hms.patients p
+           WHERE ${whereSql}
+           ORDER BY p.registered_at DESC, p.id DESC
+           LIMIT $${params.length - 1} OFFSET $${params.length}`,
+          params,
+        );
+
+        return {
+          patients: listRes.rows,
+          total: Number(countRes.rows[0]?.total || 0),
+          page,
+          pageSize,
+        };
+      },
+    );
+
+    return res.json(data);
   } catch (error) {
-    res.status(500).json({ error: 'Server error' });
+    console.error('getPatients error:', error);
+    return res.status(500).json({ error: 'Failed to load patients' });
   }
 };
 
 export const getPatient = async (req: AuthRequest, res: Response) => {
   try {
-    const patient = await prisma.patient.findUnique({
-      where: { hospitalId_uid: { hospitalId: req.user!.hospitalId, uid: req.params.uid } },
-      include: {
-        appointments: { orderBy: { scheduledAt: 'desc' }, take: 10 },
-        admissions: { orderBy: { admittedAt: 'desc' }, take: 5 },
-        invoices: { orderBy: { createdAt: 'desc' }, take: 10 },
-      }
-    });
+    const u = req.user!;
+    const uid = req.params.uid;
+    const isClinical = u.roles.some((r) => ['doctor', 'nurse', 'radiologist', 'admin'].includes(r));
+
+    const patient = await withTenantTx(
+      { tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId },
+      async (client) => {
+        const pRes = await client.query(
+          `SELECT id, uid, title, first_name, middle_name, last_name, full_name, sex, dob,
+                  blood_group, marital_status, mobile, alt_mobile, email, address1, address2,
+                  city, state, pincode, clinical_notes, registration_type, is_emergency,
+                  regularization_pending, regularized_at, registered_at
+           FROM hms.patients
+           WHERE uid = $1 AND deleted_at IS NULL`,
+          [uid],
+        );
+        const p = pRes.rows[0];
+        if (!p) return null;
+
+        const [allergies, conditions, contacts, insurance] = await Promise.all([
+          client.query('SELECT id, substance, severity, reaction FROM hms.patient_allergies WHERE patient_id = $1', [p.id]),
+          client.query('SELECT id, condition_name, icd_code, active FROM hms.patient_conditions WHERE patient_id = $1', [p.id]),
+          client.query('SELECT id, contact_name, relation, phone, is_primary FROM hms.patient_contacts WHERE patient_id = $1', [p.id]),
+          client.query('SELECT id, provider_name, tpa_name, policy_number, valid_until FROM hms.patient_insurance_policies WHERE patient_id = $1 AND active', [p.id]),
+        ]);
+
+        // Log DPDP patient record access
+        await client.query(
+          `INSERT INTO hms.patient_access_logs (tenant_id, patient_id, membership_id, acted_as_role, screen, ip)
+           VALUES ($1, $2, $3, $4, 'patient_profile', $5)`,
+          [u.tenantId, p.id, u.membershipId, u.actedAsRole, req.ip || ''],
+        );
+
+        return {
+          ...p,
+          clinical_notes: isClinical ? p.clinical_notes : null,
+          allergies: isClinical ? allergies.rows : [],
+          conditions: isClinical ? conditions.rows : [],
+          contacts: contacts.rows,
+          insurance: insurance.rows,
+        };
+      },
+    );
 
     if (!patient) return res.status(404).json({ error: 'Patient not found' });
-    res.json(patient);
+    return res.json(patient);
   } catch (error) {
-    res.status(500).json({ error: 'Server error' });
+    console.error('getPatient error:', error);
+    return res.status(500).json({ error: 'Failed to load patient' });
   }
 };
 
 export const createPatient = async (req: AuthRequest, res: Response) => {
   try {
-    const hospitalId = req.user!.hospitalId;
+    const u = req.user!;
+    const {
+      firstName,
+      middleName,
+      lastName,
+      sex,
+      dob,
+      bloodGroup,
+      mobile,
+      email,
+      address1,
+      city,
+      state,
+      pincode,
+      registrationType = 'OPD',
+      isEmergency = false,
+    } = req.body;
 
-    // Generate UID
-    const count = await prisma.patient.count({ where: { hospitalId } });
-    const year = new Date().getFullYear();
-    const uid = `HX-${year}-${String(count + 1).padStart(4, '0')}`;
+    if (!firstName || !sex) {
+      return res.status(400).json({ error: 'firstName and sex (M|F|O) are required' });
+    }
 
-    const patient = await prisma.patient.create({
-      data: { ...req.body, hospitalId, uid }
-    });
+    const created = await withTenantTx(
+      { tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId },
+      async (client) => {
+        const branchRes = await client.query<{ id: string }>(
+          'SELECT id FROM hms.branches WHERE is_default = true AND deleted_at IS NULL LIMIT 1',
+        );
+        const branchId = branchRes.rows[0]?.id;
+        if (!branchId) throw new Error('Default branch not found');
 
-    await prisma.auditLog.create({
-      data: { hospitalId, userId: req.user!.id, action: 'created', module: 'patients', recordId: patient.id }
-    });
+        const prefixRes = await client.query<{ uid_prefix: string }>(
+          'SELECT uid_prefix FROM hms.hospital_profiles LIMIT 1',
+        );
+        const prefix = prefixRes.rows[0]?.uid_prefix || 'MED';
 
-    res.status(201).json(patient);
+        const seqKey = isEmergency ? 'temp_emg_uid' : 'patient_uid';
+        const seqRes = await client.query<{ next_val: string }>(
+          `SELECT app.next_seq($1, '', $2) AS next_val`,
+          [seqKey, branchId],
+        );
+        const seqNum = Number(seqRes.rows[0].next_val);
+        const year = new Date().getFullYear();
+        const uid = isEmergency
+          ? `TEMP-EMG-${String(seqNum).padStart(4, '0')}`
+          : `${prefix}-${year}-${String(seqNum).padStart(5, '0')}`;
+
+        const fullName = [firstName, middleName, lastName].filter(Boolean).join(' ').trim();
+
+        const insertRes = await client.query(
+          `INSERT INTO hms.patients (
+            tenant_id, branch_id, uid, first_name, middle_name, last_name, full_name,
+            sex, dob, blood_group, mobile, email, address1, city, state, pincode,
+            registration_type, is_emergency, regularization_pending, created_by
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$18,$19)
+          RETURNING *`,
+          [
+            u.tenantId, branchId, uid, firstName, middleName || null, lastName || null, fullName,
+            sex, dob || null, bloodGroup || null, mobile || null, email || null,
+            address1 || null, city || null, state || null, pincode || null,
+            isEmergency ? 'Emergency' : registrationType, Boolean(isEmergency), u.membershipId,
+          ],
+        );
+
+        const patient = insertRes.rows[0];
+        await client.query(
+          `INSERT INTO hms.audit_records (
+            tenant_id, membership_id, user_name_snapshot, acted_as_role,
+            action, module, record_type, record_id, patient_name_snapshot, ip
+          ) VALUES ($1,$2,$3,$4,'created','patient','Patient',$5,$6,$7)`,
+          [u.tenantId, u.membershipId, u.name, u.actedAsRole, patient.uid, patient.full_name, req.ip || ''],
+        );
+        return patient;
+      },
+    );
+
+    return res.status(201).json(created);
   } catch (error) {
-    res.status(500).json({ error: 'Server error' });
+    console.error('createPatient error:', error);
+    return res.status(500).json({ error: 'Failed to register patient' });
   }
 };
 
 export const updatePatient = async (req: AuthRequest, res: Response) => {
   try {
-    const patient = await prisma.patient.update({
-      where: { hospitalId_uid: { hospitalId: req.user!.hospitalId, uid: req.params.uid } },
-      data: req.body
-    });
+    const u = req.user!;
+    const uid = req.params.uid;
+    const { firstName, middleName, lastName, mobile, address1, city, state, pincode, regularize } = req.body;
 
-    await prisma.auditLog.create({
-      data: { hospitalId: req.user!.hospitalId, userId: req.user!.id, action: 'edited', module: 'patients', recordId: patient.id }
-    });
+    const updated = await withTenantTx(
+      { tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId },
+      async (client) => {
+        const existingRes = await client.query('SELECT * FROM hms.patients WHERE uid = $1 AND deleted_at IS NULL', [uid]);
+        const existing = existingRes.rows[0];
+        if (!existing) return null;
 
-    res.json(patient);
+        const nextFirst = firstName ?? existing.first_name;
+        const nextMid = middleName ?? existing.middle_name;
+        const nextLast = lastName ?? existing.last_name;
+        const fullName = [nextFirst, nextMid, nextLast].filter(Boolean).join(' ').trim();
+
+        const resUpd = await client.query(
+          `UPDATE hms.patients
+           SET first_name = $1,
+               middle_name = $2,
+               last_name = $3,
+               full_name = $4,
+               mobile = COALESCE($5, mobile),
+               address1 = COALESCE($6, address1),
+               city = COALESCE($7, city),
+               state = COALESCE($8, state),
+               pincode = COALESCE($9, pincode),
+               regularization_pending = CASE WHEN $10 THEN false ELSE regularization_pending END,
+               regularized_at = CASE WHEN $10 THEN now() ELSE regularized_at END,
+               regularized_by = CASE WHEN $10 THEN $11 ELSE regularized_by END
+           WHERE id = $12
+           RETURNING *`,
+          [
+            nextFirst, nextMid, nextLast, fullName,
+            mobile ?? null, address1 ?? null, city ?? null, state ?? null, pincode ?? null,
+            Boolean(regularize), u.membershipId, existing.id,
+          ],
+        );
+
+        await client.query(
+          `INSERT INTO hms.audit_records (
+            tenant_id, membership_id, user_name_snapshot, acted_as_role,
+            action, module, record_type, record_id, patient_name_snapshot, ip
+          ) VALUES ($1,$2,$3,$4,'edited','patient','Patient',$5,$6,$7)`,
+          [u.tenantId, u.membershipId, u.name, u.actedAsRole, uid, fullName, req.ip || ''],
+        );
+
+        return resUpd.rows[0];
+      },
+    );
+
+    if (!updated) return res.status(404).json({ error: 'Patient not found' });
+    return res.json(updated);
   } catch (error) {
-    res.status(500).json({ error: 'Server error' });
+    console.error('updatePatient error:', error);
+    return res.status(500).json({ error: 'Failed to update patient' });
   }
 };

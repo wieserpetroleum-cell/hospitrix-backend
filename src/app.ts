@@ -4,24 +4,38 @@ import helmet from 'helmet';
 import morgan from 'morgan';
 import rateLimit from 'express-rate-limit';
 import { env } from './config/env';
+import { checkDbHealth } from './config/database';
 
-// Routes
 import authRoutes from './routes/auth.routes';
 import patientsRoutes from './routes/patients.routes';
+import hmsRoutes from './routes/hms.routes';
 
 const app = express();
 
 // ─── SECURITY MIDDLEWARE ───────────────────────────────
 app.use(helmet());
-app.use(cors({
-  origin: [env.FRONTEND_URL, 'http://localhost:5173'],
-  credentials: true,
-}));
+
+const allowedOrigins = env.FRONTEND_URL.split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (!origin || allowedOrigins.includes(origin)) {
+        callback(null, true);
+      } else {
+        callback(null, false);
+      }
+    },
+    credentials: true,
+  }),
+);
 
 // Rate limiting
 const limiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 100,
+  windowMs: 15 * 60 * 1000,
+  max: 1000,
 });
 app.use('/api', limiter);
 
@@ -31,11 +45,14 @@ app.use(express.urlencoded({ extended: true }));
 app.use(morgan(env.NODE_ENV === 'development' ? 'dev' : 'combined'));
 
 // ─── HEALTH CHECK ──────────────────────────────────────
-app.get('/health', (req, res) => {
+app.get('/health', async (_req, res) => {
+  const db = await checkDbHealth();
   res.json({
     status: 'ok',
-    version: '1.0.0',
+    version: '2.0.0',
     name: 'Hospitrix API',
+    database: db.connected ? 'connected' : 'disconnected',
+    databaseDetail: db.detail,
     timestamp: new Date().toISOString(),
   });
 });
@@ -43,16 +60,7 @@ app.get('/health', (req, res) => {
 // ─── API ROUTES ────────────────────────────────────────
 app.use('/api/v1/auth', authRoutes);
 app.use('/api/v1/patients', patientsRoutes);
-
-// More routes will be added here:
-// app.use('/api/v1/appointments', appointmentsRoutes);
-// app.use('/api/v1/consultations', consultationsRoutes);
-// app.use('/api/v1/admissions', admissionsRoutes);
-// app.use('/api/v1/billing', billingRoutes);
-// app.use('/api/v1/radiology', radiologyRoutes);
-// app.use('/api/v1/tpa', tpaRoutes);
-// app.use('/api/v1/notifications', notificationsRoutes);
-// app.use('/api/v1/admin', adminRoutes);
+app.use('/api/v1', hmsRoutes);
 
 // ─── 404 HANDLER ──────────────────────────────────────
 app.use('*', (req, res) => {
@@ -60,21 +68,14 @@ app.use('*', (req, res) => {
 });
 
 // ─── ERROR HANDLER ─────────────────────────────────────
-app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+app.use((err: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   console.error(err.stack);
   res.status(500).json({ error: 'Something went wrong!' });
 });
 
 // ─── START SERVER ──────────────────────────────────────
 app.listen(env.PORT, () => {
-  console.log(`
-  🏥 Hospitrix API Running!
-  ─────────────────────────
-  Environment: ${env.NODE_ENV}
-  Port: ${env.PORT}
-  URL: http://localhost:${env.PORT}
-  Health: http://localhost:${env.PORT}/health
-  `);
+  console.log(`Hospitrix API v2.0.0 listening on port ${env.PORT} (${env.NODE_ENV})`);
 });
 
 export default app;
