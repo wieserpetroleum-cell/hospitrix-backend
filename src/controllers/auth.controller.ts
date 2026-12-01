@@ -22,7 +22,7 @@ export const login = async (req: Request, res: Response) => {
   try {
     const email = String(req.body?.email || '').trim().toLowerCase();
     const password = String(req.body?.password || '');
-    const subdomain = String(req.body?.tenantSubdomain || req.body?.hospitalCode || 'medicore')
+    const subdomain = String(req.body?.tenantSubdomain || req.body?.hospitalCode || '')
       .trim()
       .toLowerCase();
 

@@ -9,6 +9,8 @@ import { checkDbHealth } from './config/database';
 import authRoutes from './routes/auth.routes';
 import patientsRoutes from './routes/patients.routes';
 import hmsRoutes from './routes/hms.routes';
+import superadminRoutes from './routes/superadmin.routes';
+import adminRoutes from './routes/admin.routes';
 
 const app = express();
 
@@ -60,6 +62,8 @@ app.get('/health', async (_req, res) => {
 // ─── API ROUTES ────────────────────────────────────────
 app.use('/api/v1/auth', authRoutes);
 app.use('/api/v1/patients', patientsRoutes);
+app.use('/api/v1/superadmin', superadminRoutes);
+app.use('/api/v1/admin', adminRoutes);
 app.use('/api/v1', hmsRoutes);
 
 // ─── 404 HANDLER ──────────────────────────────────────
