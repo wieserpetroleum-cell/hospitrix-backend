@@ -170,7 +170,7 @@ router.post('/admissions', checkModule('ipd'), requirePermission('ipd', 'create'
         const admNo = String(b.admissionNo || `ADM-${Date.now().toString().slice(-6)}`);
         const r = await client.query(
           `INSERT INTO hms.admissions (tenant_id, branch_id, admission_no, patient_id, primary_doctor_id, allocated_by, reason, status)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,'admitted')
+           VALUES ($1,$2,$3,$4,$5,$6,$7,'active')
            RETURNING *`,
           [u.tenantId, branchId, admNo, patientId, primaryDoctorId, u.membershipId, String(b.reason || 'Inpatient admission')],
         );
