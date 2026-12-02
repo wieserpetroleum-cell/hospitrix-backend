@@ -19,7 +19,13 @@ const DEFAULT_ROLE_DEFS = [
   { key: 'radtech', name: 'Radiology Technician' },
 ];
 
-const MODULE_KEYS = ['opd', 'ipd', 'pharmacy', 'radiology', 'tpa', 'sms', 'whatsapp', 'tallyExport'] as const;
+const MODULE_KEYS = ['opd', 'ipd', 'pharmacy', 'radiology', 'tpa', 'sms', 'whatsapp', 'tally_export'] as const;
+
+function readServiceFlag(services: Record<string, unknown>, dbKey: (typeof MODULE_KEYS)[number], fallback = true): boolean {
+  if (dbKey in services) return Boolean(services[dbKey]);
+  if (dbKey === 'tally_export' && 'tallyExport' in services) return Boolean(services.tallyExport);
+  return fallback;
+}
 
 interface SuperAdminTokenPayload {
   scope: 'superadmin';
@@ -253,13 +259,13 @@ router.post('/tenants', requireSuperAdmin, async (req: Request, res: Response) =
         ],
       );
 
-      const services = (b.services ?? {}) as Record<string, boolean>;
+      const services = (b.services ?? {}) as Record<string, unknown>;
       for (const mk of MODULE_KEYS) {
         await client.query(
           `INSERT INTO hms.tenant_modules (tenant_id, module_key, enabled)
            VALUES ($1, $2, $3)
            ON CONFLICT (tenant_id, module_key) DO UPDATE SET enabled = EXCLUDED.enabled`,
-          [tenantId, mk, services[mk] ?? true],
+          [tenantId, mk, readServiceFlag(services, mk, true)],
         );
       }
 
@@ -375,13 +381,14 @@ router.patch('/tenants/:id', requireSuperAdmin, async (req: Request, res: Respon
       );
 
       if (b.services && typeof b.services === 'object') {
+        const services = b.services as Record<string, unknown>;
         for (const mk of MODULE_KEYS) {
-          if (mk in b.services) {
+          if (mk in services || (mk === 'tally_export' && 'tallyExport' in services)) {
             await client.query(
               `INSERT INTO hms.tenant_modules (tenant_id, module_key, enabled)
                VALUES ($1, $2, $3)
                ON CONFLICT (tenant_id, module_key) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = now()`,
-              [tenantId, mk, Boolean(b.services[mk])],
+              [tenantId, mk, readServiceFlag(services, mk, true)],
             );
           }
         }
