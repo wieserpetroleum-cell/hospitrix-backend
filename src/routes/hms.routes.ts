@@ -131,6 +131,57 @@ router.get('/admissions', checkModule('ipd'), requirePermission('ipd', 'view'), 
   }
 });
 
+router.post('/admissions', checkModule('ipd'), requirePermission('ipd', 'create'), async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.user!;
+    const b = req.body ?? {};
+    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const saved = await withTenantTx(
+      { tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId },
+      async (client) => {
+        const br = await client.query<{ id: string }>(
+          `SELECT id FROM hms.branches WHERE deleted_at IS NULL ORDER BY is_default DESC, created_at ASC LIMIT 1`,
+        );
+        const branchId = br.rows[0]?.id;
+        if (!branchId) throw new Error('Default branch not found');
+
+        let patientId = UUID_RE.test(String(b.patientId || '')) ? String(b.patientId) : null;
+        if (!patientId && b.patientUid) {
+          const pRes = await client.query<{ id: string }>(
+            `SELECT id FROM hms.patients WHERE tenant_id = $1 AND uid = $2 AND deleted_at IS NULL LIMIT 1`,
+            [u.tenantId, String(b.patientUid)],
+          );
+          patientId = pRes.rows[0]?.id ?? null;
+        }
+        if (!patientId) throw new Error('Patient not found in database');
+
+        let primaryDoctorId = UUID_RE.test(String(b.primaryDoctorId || '')) ? String(b.primaryDoctorId) : null;
+        if (!primaryDoctorId) {
+          const dRes = await client.query<{ id: string }>(
+            `SELECT id FROM hms.doctor_profiles WHERE tenant_id = $1 AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 1`,
+            [u.tenantId],
+          );
+          primaryDoctorId = dRes.rows[0]?.id ?? null;
+        }
+        if (!primaryDoctorId) throw new Error('Primary doctor not found in database');
+
+        const admNo = String(b.admissionNo || `ADM-${Date.now().toString().slice(-6)}`);
+        const r = await client.query(
+          `INSERT INTO hms.admissions (tenant_id, branch_id, admission_no, patient_id, primary_doctor_id, allocated_by, reason, status)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,'admitted')
+           RETURNING *`,
+          [u.tenantId, branchId, admNo, patientId, primaryDoctorId, u.membershipId, String(b.reason || 'Inpatient admission')],
+        );
+        return r.rows[0];
+      },
+    );
+    return res.status(201).json(saved);
+  } catch (err: any) {
+    console.error('create admission error:', err);
+    return res.status(400).json({ error: err?.message || 'Failed to create admission' });
+  }
+});
+
 router.post('/admissions/:id/discharge/clinical', checkModule('ipd'), requirePermission('ipd', 'approve'), async (req: AuthRequest, res: Response) => {
   try {
     const u = req.user!;

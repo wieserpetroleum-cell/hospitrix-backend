@@ -130,10 +130,16 @@ export const getPatient = async (req: AuthRequest, res: Response) => {
 export const createPatient = async (req: AuthRequest, res: Response) => {
   try {
     const u = req.user!;
+    const rawName = String(req.body?.name || '').trim();
+    const firstName = String(req.body?.firstName || rawName.split(/\s+/)[0] || '').trim();
+    const middleName = req.body?.middleName;
+    const lastName =
+      req.body?.lastName !== undefined
+        ? req.body.lastName
+        : rawName
+          ? rawName.split(/\s+/).slice(1).join(' ')
+          : '';
     const {
-      firstName,
-      middleName,
-      lastName,
       sex,
       dob,
       bloodGroup,
@@ -144,7 +150,7 @@ export const createPatient = async (req: AuthRequest, res: Response) => {
       state,
       pincode,
       registrationType = 'OPD',
-      isEmergency = false,
+      isEmergency = Boolean(req.body?.emergency),
     } = req.body;
 
     if (!firstName || !sex) {

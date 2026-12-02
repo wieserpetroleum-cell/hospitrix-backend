@@ -307,6 +307,28 @@ router.post('/tenants', requireSuperAdmin, async (req: Request, res: Response) =
         if (r.key === 'admin') adminRoleId = rRes.rows[0].id;
       }
 
+      // Copy RBAC permission matrix from the template tenant (MediCore)
+      await client.query(
+        `INSERT INTO hms.role_permissions (tenant_id, role_id, module, action)
+         SELECT r.tenant_id, r.id, tpl.module, tpl.action
+         FROM hms.roles r
+         JOIN hms.roles tpl_r
+           ON tpl_r.tenant_id = '11111111-1111-1111-1111-111111111111'::uuid
+          AND tpl_r.key = r.key
+         JOIN hms.role_permissions tpl
+           ON tpl.role_id = tpl_r.id
+         WHERE r.tenant_id = $1
+         ON CONFLICT DO NOTHING`,
+        [tenantId],
+      );
+
+      // Seed a default General Medicine department
+      await client.query(
+        `INSERT INTO hms.departments (tenant_id, name, opd_active, ipd_active, status)
+         VALUES ($1, 'General Medicine', true, true, 'active')`,
+        [tenantId],
+      );
+
       // Create/link Hospital Admin user & membership
       const uRes = await client.query<{ id: string }>(
         `INSERT INTO hms.app_users (email, password_hash, full_name, phone, status)

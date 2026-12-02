@@ -17,26 +17,32 @@ router.get('/workspace', async (req: AuthRequest, res: Response) => {
         const [depts, docs, wards, cats, beds, roles, users] = await Promise.all([
           client.query(
             `SELECT id, name, head_doctor_id, opd_active, ipd_active, status
-             FROM hms.departments WHERE deleted_at IS NULL ORDER BY name`,
+             FROM hms.departments WHERE tenant_id = $1 AND deleted_at IS NULL ORDER BY name`,
+            [u.tenantId],
           ),
           client.query(
             `SELECT id, department_id, first_name, last_name, speciality, doctor_type, registration_no,
                     registration_expiry::text, qualification, mobile, email::text, revenue_share_model,
                     revenue_share_pct, status, schedule, leaves
-             FROM hms.doctor_profiles WHERE deleted_at IS NULL ORDER BY first_name, last_name`,
+             FROM hms.doctor_profiles WHERE tenant_id = $1 AND deleted_at IS NULL ORDER BY first_name, last_name`,
+            [u.tenantId],
           ),
           client.query(
-            `SELECT id, name, floor, gender, status FROM hms.wards WHERE deleted_at IS NULL ORDER BY name`,
+            `SELECT id, name, floor, gender, status FROM hms.wards WHERE tenant_id = $1 AND deleted_at IS NULL ORDER BY name`,
+            [u.tenantId],
           ),
           client.query(
-            `SELECT id, name, default_daily_rate FROM hms.bed_categories WHERE deleted_at IS NULL ORDER BY name`,
+            `SELECT id, name, default_daily_rate FROM hms.bed_categories WHERE tenant_id = $1 AND deleted_at IS NULL ORDER BY name`,
+            [u.tenantId],
           ),
           client.query(
             `SELECT id, ward_id, category_id, bed_number, daily_rate, equipment, active
-             FROM hms.ward_beds WHERE deleted_at IS NULL ORDER BY bed_number`,
+             FROM hms.ward_beds WHERE tenant_id = $1 AND deleted_at IS NULL ORDER BY bed_number`,
+            [u.tenantId],
           ),
           client.query(
-            `SELECT id, key, name, is_system FROM hms.roles WHERE deleted_at IS NULL ORDER BY is_system DESC, name`,
+            `SELECT id, key, name, is_system FROM hms.roles WHERE tenant_id = $1 AND deleted_at IS NULL ORDER BY is_system DESC, name`,
+            [u.tenantId],
           ),
           client.query(
             `SELECT tm.id, u.full_name, u.email::text, u.phone, tm.employee_id, tm.department_id,
@@ -47,9 +53,10 @@ router.get('/workspace', async (req: AuthRequest, res: Response) => {
              JOIN hms.app_users u ON u.id = tm.user_id
              LEFT JOIN hms.membership_roles mr ON mr.membership_id = tm.id
              LEFT JOIN hms.roles r ON r.id = mr.role_id
-             WHERE tm.deleted_at IS NULL AND u.deleted_at IS NULL
+             WHERE tm.tenant_id = $1 AND tm.deleted_at IS NULL AND u.deleted_at IS NULL
              GROUP BY tm.id, u.full_name, u.email, u.phone, tm.employee_id, tm.department_id, tm.status, tm.created_at, tm.last_login
              ORDER BY tm.created_at DESC`,
+            [u.tenantId],
           ),
         ]);
 
@@ -406,8 +413,8 @@ router.post('/users', async (req: AuthRequest, res: Response) => {
       const allKeys = Array.from(new Set([primaryKey, ...extraKeys]));
       for (const key of allKeys) {
         const rRes = await c.query<{ id: string }>(
-          `SELECT id FROM hms.roles WHERE key = $1 AND deleted_at IS NULL LIMIT 1`,
-          [key],
+          `SELECT id FROM hms.roles WHERE tenant_id = $1 AND key = $2 AND deleted_at IS NULL LIMIT 1`,
+          [u.tenantId, key],
         );
         if (rRes.rows[0]) {
           await c.query(
