@@ -241,10 +241,11 @@ router.post('/tenants', requireSuperAdmin, async (req: Request, res: Response) =
       const tenantId = tRes.rows[0].id;
       const onboardedAt = tRes.rows[0].onboarded_at.slice(0, 10);
 
+      const uidPrefix = subdomain.replace(/[^a-z0-9]/gi, '').slice(0, 3).toUpperCase() || 'HSP';
       await client.query(
-        `INSERT INTO hms.hospital_profiles (tenant_id, legal_name, address1, address2, city, state, pincode, phones, emails, gstin)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-         ON CONFLICT (tenant_id) DO NOTHING`,
+        `INSERT INTO hms.hospital_profiles (tenant_id, legal_name, address1, address2, city, state, pincode, phones, emails, gstin, uid_prefix, invoice_prefix)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'INV')
+         ON CONFLICT (tenant_id) DO UPDATE SET uid_prefix = EXCLUDED.uid_prefix`,
         [
           tenantId,
           name,
@@ -256,6 +257,7 @@ router.post('/tenants', requireSuperAdmin, async (req: Request, res: Response) =
           b.contactPhone ? [String(b.contactPhone)] : [],
           b.contactEmail ? [String(b.contactEmail)] : [],
           b.gstin || '',
+          uidPrefix,
         ],
       );
 

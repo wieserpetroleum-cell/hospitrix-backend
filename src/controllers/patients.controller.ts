@@ -140,12 +140,16 @@ export const createPatient = async (req: AuthRequest, res: Response) => {
           ? rawName.split(/\s+/).slice(1).join(' ')
           : '';
     const {
+      title,
       sex,
       dob,
       bloodGroup,
+      maritalStatus,
       mobile,
+      altMobile,
       email,
       address1,
+      address2,
       city,
       state,
       pincode,
@@ -195,15 +199,15 @@ export const createPatient = async (req: AuthRequest, res: Response) => {
 
         const insertRes = await client.query(
           `INSERT INTO hms.patients (
-            tenant_id, branch_id, uid, first_name, middle_name, last_name, full_name,
-            sex, dob, blood_group, mobile, email, address1, city, state, pincode,
+            tenant_id, branch_id, uid, title, first_name, middle_name, last_name, full_name,
+            sex, dob, blood_group, marital_status, mobile, alt_mobile, email, address1, address2, city, state, pincode,
             registration_type, is_emergency, regularization_pending, created_by
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$18,$19)
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$22,$23)
           RETURNING *`,
           [
-            u.tenantId, branchId, uid, firstName, middleName || null, lastName || null, fullName,
-            sex, dob || null, normalizedBloodGroup, mobile || null, email || null,
-            address1 || null, city || null, state || null, pincode || null,
+            u.tenantId, branchId, uid, title || null, firstName, middleName || null, lastName || null, fullName,
+            sex, dob || null, normalizedBloodGroup, maritalStatus || null, mobile || null, altMobile || null, email || null,
+            address1 || null, address2 || null, city || null, state || null, pincode || null,
             isEmergency ? 'Emergency' : normalizedRegType, Boolean(isEmergency), u.membershipId,
           ],
         );
