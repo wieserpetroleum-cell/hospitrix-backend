@@ -315,10 +315,10 @@ router.post('/tenants', requireSuperAdmin, async (req: Request, res: Response) =
       );
       if (adminRoleId) {
         await client.query(
-          `INSERT INTO hms.membership_roles (membership_id, role_id, is_primary)
-           VALUES ($1, $2, true)
+          `INSERT INTO hms.membership_roles (tenant_id, membership_id, role_id, is_primary)
+           VALUES ($1, $2, $3, true)
            ON CONFLICT DO NOTHING`,
-          [mRes.rows[0].id, adminRoleId],
+          [tenantId, mRes.rows[0].id, adminRoleId],
         );
       }
 

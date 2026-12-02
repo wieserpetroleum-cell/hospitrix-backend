@@ -401,8 +401,8 @@ router.post('/users', async (req: AuthRequest, res: Response) => {
         );
         if (rRes.rows[0]) {
           await c.query(
-            `INSERT INTO hms.membership_roles (membership_id, role_id, is_primary) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
-            [membershipId, rRes.rows[0].id, key === primaryKey],
+            `INSERT INTO hms.membership_roles (tenant_id, membership_id, role_id, is_primary) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
+            [u.tenantId, membershipId, rRes.rows[0].id, key === primaryKey],
           );
         }
       }
