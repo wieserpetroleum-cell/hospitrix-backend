@@ -22,8 +22,8 @@ export const getPatients = async (req: AuthRequest, res: Response) => {
     const data = await withTenantTx(
       { tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId },
       async (client) => {
-        const where: string[] = ['p.deleted_at IS NULL'];
-        const params: unknown[] = [];
+        const where: string[] = ['p.tenant_id = $1', 'p.deleted_at IS NULL'];
+        const params: unknown[] = [u.tenantId];
 
         if (search) {
           params.push(`%${search}%`);
@@ -88,8 +88,8 @@ export const getPatient = async (req: AuthRequest, res: Response) => {
                   city, state, pincode, clinical_notes, registration_type, is_emergency,
                   regularization_pending, regularized_at, registered_at
            FROM hms.patients
-           WHERE uid = $1 AND deleted_at IS NULL`,
-          [uid],
+           WHERE tenant_id = $1 AND uid = $2 AND deleted_at IS NULL`,
+          [u.tenantId, uid],
         );
         const p = pRes.rows[0];
         if (!p) return null;
@@ -161,13 +161,15 @@ export const createPatient = async (req: AuthRequest, res: Response) => {
       { tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId },
       async (client) => {
         const branchRes = await client.query<{ id: string }>(
-          'SELECT id FROM hms.branches WHERE is_default = true AND deleted_at IS NULL LIMIT 1',
+          'SELECT id FROM hms.branches WHERE tenant_id = $1 AND is_default = true AND deleted_at IS NULL LIMIT 1',
+          [u.tenantId],
         );
         const branchId = branchRes.rows[0]?.id;
         if (!branchId) throw new Error('Default branch not found');
 
         const prefixRes = await client.query<{ uid_prefix: string }>(
-          'SELECT uid_prefix FROM hms.hospital_profiles LIMIT 1',
+          'SELECT uid_prefix FROM hms.hospital_profiles WHERE tenant_id = $1 LIMIT 1',
+          [u.tenantId],
         );
         const prefix = prefixRes.rows[0]?.uid_prefix || 'MED';
 
@@ -183,6 +185,13 @@ export const createPatient = async (req: AuthRequest, res: Response) => {
           : `${prefix}-${year}-${String(seqNum).padStart(5, '0')}`;
 
         const fullName = [firstName, middleName, lastName].filter(Boolean).join(' ').trim();
+        const VALID_BLOOD_GROUPS = new Set(['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-']);
+        const normalizedBloodGroup = VALID_BLOOD_GROUPS.has(String(bloodGroup || '').trim())
+          ? String(bloodGroup).trim()
+          : null;
+        const normalizedRegType = ['OPD', 'IPD', 'Emergency'].includes(String(registrationType))
+          ? String(registrationType)
+          : 'OPD';
 
         const insertRes = await client.query(
           `INSERT INTO hms.patients (
@@ -193,9 +202,9 @@ export const createPatient = async (req: AuthRequest, res: Response) => {
           RETURNING *`,
           [
             u.tenantId, branchId, uid, firstName, middleName || null, lastName || null, fullName,
-            sex, dob || null, bloodGroup || null, mobile || null, email || null,
+            sex, dob || null, normalizedBloodGroup, mobile || null, email || null,
             address1 || null, city || null, state || null, pincode || null,
-            isEmergency ? 'Emergency' : registrationType, Boolean(isEmergency), u.membershipId,
+            isEmergency ? 'Emergency' : normalizedRegType, Boolean(isEmergency), u.membershipId,
           ],
         );
 
@@ -227,7 +236,7 @@ export const updatePatient = async (req: AuthRequest, res: Response) => {
     const updated = await withTenantTx(
       { tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId },
       async (client) => {
-        const existingRes = await client.query('SELECT * FROM hms.patients WHERE uid = $1 AND deleted_at IS NULL', [uid]);
+        const existingRes = await client.query('SELECT * FROM hms.patients WHERE tenant_id = $1 AND uid = $2 AND deleted_at IS NULL', [u.tenantId, uid]);
         const existing = existingRes.rows[0];
         if (!existing) return null;
 

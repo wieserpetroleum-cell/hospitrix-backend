@@ -20,21 +20,22 @@ router.get('/bootstrap', async (req: AuthRequest, res: Response) => {
       { tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId },
       async (client) => {
         const [profile, sop, branches, departments, doctors, wards, beds, services] = await Promise.all([
-          client.query('SELECT * FROM hms.hospital_profiles LIMIT 1'),
-          client.query('SELECT * FROM hms.sop_settings LIMIT 1'),
-          client.query('SELECT * FROM hms.branches WHERE deleted_at IS NULL ORDER BY is_default DESC, name'),
-          client.query('SELECT * FROM hms.departments WHERE deleted_at IS NULL ORDER BY name'),
-          client.query('SELECT * FROM hms.doctor_profiles WHERE deleted_at IS NULL ORDER BY first_name, last_name'),
-          client.query('SELECT * FROM hms.wards WHERE deleted_at IS NULL ORDER BY name'),
+          client.query('SELECT * FROM hms.hospital_profiles WHERE tenant_id = $1 LIMIT 1', [u.tenantId]),
+          client.query('SELECT * FROM hms.sop_settings WHERE tenant_id = $1 LIMIT 1', [u.tenantId]),
+          client.query('SELECT * FROM hms.branches WHERE tenant_id = $1 AND deleted_at IS NULL ORDER BY is_default DESC, name', [u.tenantId]),
+          client.query('SELECT * FROM hms.departments WHERE tenant_id = $1 AND deleted_at IS NULL ORDER BY name', [u.tenantId]),
+          client.query('SELECT * FROM hms.doctor_profiles WHERE tenant_id = $1 AND deleted_at IS NULL ORDER BY first_name, last_name', [u.tenantId]),
+          client.query('SELECT * FROM hms.wards WHERE tenant_id = $1 AND deleted_at IS NULL ORDER BY name', [u.tenantId]),
           client.query(
             `SELECT wb.*, w.name AS ward_name, bc.name AS category_name
              FROM hms.ward_beds wb
              JOIN hms.wards w ON w.tenant_id = wb.tenant_id AND w.id = wb.ward_id
              JOIN hms.bed_categories bc ON bc.tenant_id = wb.tenant_id AND bc.id = wb.category_id
-             WHERE wb.deleted_at IS NULL
+             WHERE wb.tenant_id = $1 AND wb.deleted_at IS NULL
              ORDER BY w.name, wb.bed_number`,
+            [u.tenantId],
           ),
-          client.query('SELECT * FROM hms.services WHERE deleted_at IS NULL ORDER BY category, name'),
+          client.query('SELECT * FROM hms.services WHERE tenant_id = $1 AND deleted_at IS NULL ORDER BY category, name', [u.tenantId]),
         ]);
         return {
           hospitalProfile: profile.rows[0] ?? null,
@@ -63,17 +64,17 @@ router.get('/appointments', checkModule('opd'), requirePermission('appointments'
     const data = await withTenantTx(
       { tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId },
       async (client) => {
-        const countRes = await client.query<{ total: string }>('SELECT count(*) AS total FROM hms.appointments WHERE deleted_at IS NULL');
+        const countRes = await client.query<{ total: string }>('SELECT count(*) AS total FROM hms.appointments WHERE tenant_id = $1 AND deleted_at IS NULL', [u.tenantId]);
         const rowsRes = await client.query(
           `SELECT a.*, p.uid AS patient_uid, p.full_name AS patient_name,
                   dp.first_name || ' ' || dp.last_name AS doctor_name
            FROM hms.appointments a
            JOIN hms.patients p ON p.tenant_id = a.tenant_id AND p.id = a.patient_id
            JOIN hms.doctor_profiles dp ON dp.tenant_id = a.tenant_id AND dp.id = a.doctor_id
-           WHERE a.deleted_at IS NULL
+           WHERE a.tenant_id = $1 AND a.deleted_at IS NULL
            ORDER BY a.appt_start DESC
-           LIMIT $1 OFFSET $2`,
-          [pageSize, offset],
+           LIMIT $2 OFFSET $3`,
+          [u.tenantId, pageSize, offset],
         );
         return { appointments: rowsRes.rows, total: Number(countRes.rows[0]?.total || 0), page, pageSize };
       },
@@ -109,7 +110,7 @@ router.get('/admissions', checkModule('ipd'), requirePermission('ipd', 'view'), 
     const data = await withTenantTx(
       { tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId },
       async (client) => {
-        const countRes = await client.query<{ total: string }>('SELECT count(*) AS total FROM hms.admissions');
+        const countRes = await client.query<{ total: string }>('SELECT count(*) AS total FROM hms.admissions WHERE tenant_id = $1', [u.tenantId]);
         const rowsRes = await client.query(
           `SELECT adm.*, p.uid AS patient_uid, p.full_name AS patient_name,
                   ds.signed_at AS clinical_signed_at, gp.pass_no AS gate_pass_no, gp.issued_at AS gate_pass_issued_at
@@ -117,9 +118,10 @@ router.get('/admissions', checkModule('ipd'), requirePermission('ipd', 'view'), 
            JOIN hms.patients p ON p.tenant_id = adm.tenant_id AND p.id = adm.patient_id
            LEFT JOIN hms.discharge_summaries ds ON ds.tenant_id = adm.tenant_id AND ds.admission_id = adm.id
            LEFT JOIN hms.gate_passes gp ON gp.tenant_id = adm.tenant_id AND gp.admission_id = adm.id
+           WHERE adm.tenant_id = $1
            ORDER BY adm.admitted_at DESC
-           LIMIT $1 OFFSET $2`,
-          [pageSize, offset],
+           LIMIT $2 OFFSET $3`,
+          [u.tenantId, pageSize, offset],
         );
         return { admissions: rowsRes.rows, total: Number(countRes.rows[0]?.total || 0), page, pageSize };
       },
@@ -226,7 +228,7 @@ router.get('/billing/ledger', requirePermission('billing', 'view'), async (req: 
     const data = await withTenantTx(
       { tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId },
       async (client) => {
-        const countRes = await client.query<{ total: string }>('SELECT count(*) AS total FROM hms.invoices');
+        const countRes = await client.query<{ total: string }>('SELECT count(*) AS total FROM hms.invoices WHERE tenant_id = $1', [u.tenantId]);
         const rowsRes = await client.query(
           `SELECT i.id, i.invoice_no, i.patient_name_snapshot, p.uid AS patient_uid,
                   i.source_type, i.subtotal, i.tax_amount, i.total, i.status, i.created_at,
@@ -234,9 +236,10 @@ router.get('/billing/ledger', requirePermission('billing', 'view'), async (req: 
            FROM hms.invoices i
            JOIN hms.patients p ON p.tenant_id = i.tenant_id AND p.id = i.patient_id
            JOIN hms.invoice_balances b ON b.tenant_id = i.tenant_id AND b.invoice_id = i.id
+           WHERE i.tenant_id = $1
            ORDER BY i.created_at DESC, i.id DESC
-           LIMIT $1 OFFSET $2`,
-          [pageSize, offset],
+           LIMIT $2 OFFSET $3`,
+          [u.tenantId, pageSize, offset],
         );
         return { invoices: rowsRes.rows, total: Number(countRes.rows[0]?.total || 0), page, pageSize };
       },
@@ -256,14 +259,15 @@ router.get('/radiology/orders', checkModule('radiology'), requirePermission('rad
     const data = await withTenantTx(
       { tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId },
       async (client) => {
-        const countRes = await client.query<{ total: string }>('SELECT count(*) AS total FROM hms.radiology_orders');
+        const countRes = await client.query<{ total: string }>('SELECT count(*) AS total FROM hms.radiology_orders WHERE tenant_id = $1', [u.tenantId]);
         const rowsRes = await client.query(
           `SELECT ro.*, p.uid AS patient_uid, p.full_name AS patient_name
            FROM hms.radiology_orders ro
            JOIN hms.patients p ON p.tenant_id = ro.tenant_id AND p.id = ro.patient_id
+           WHERE ro.tenant_id = $1
            ORDER BY ro.ordered_at DESC, ro.id DESC
-           LIMIT $1 OFFSET $2`,
-          [pageSize, offset],
+           LIMIT $2 OFFSET $3`,
+          [u.tenantId, pageSize, offset],
         );
         return { orders: rowsRes.rows, total: Number(countRes.rows[0]?.total || 0), page, pageSize };
       },
@@ -299,17 +303,17 @@ router.get('/pharmacy/medicines', checkModule('pharmacy'), requirePermission('ph
     const data = await withTenantTx(
       { tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId },
       async (client) => {
-        const countRes = await client.query<{ total: string }>('SELECT count(*) AS total FROM hms.medicines WHERE deleted_at IS NULL');
+        const countRes = await client.query<{ total: string }>('SELECT count(*) AS total FROM hms.medicines WHERE tenant_id = $1 AND deleted_at IS NULL', [u.tenantId]);
         const medsRes = await client.query(
           `SELECT m.*,
                   coalesce(json_agg(mb ORDER BY mb.expiry_date ASC) FILTER (WHERE mb.id IS NOT NULL), '[]'::json) AS batches
            FROM hms.medicines m
            LEFT JOIN hms.medicine_batches mb ON mb.tenant_id = m.tenant_id AND mb.medicine_id = m.id
-           WHERE m.deleted_at IS NULL
+           WHERE m.tenant_id = $1 AND m.deleted_at IS NULL
            GROUP BY m.id
            ORDER BY m.name ASC
-           LIMIT $1 OFFSET $2`,
-          [pageSize, offset],
+           LIMIT $2 OFFSET $3`,
+          [u.tenantId, pageSize, offset],
         );
         return { medicines: medsRes.rows, total: Number(countRes.rows[0]?.total || 0), page, pageSize };
       },
@@ -329,10 +333,10 @@ router.get('/admin/audit', requirePermission('admin', 'view'), async (req: AuthR
     const data = await withTenantTx(
       { tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId },
       async (client) => {
-        const countRes = await client.query<{ total: string }>('SELECT count(*) AS total FROM hms.audit_records');
+        const countRes = await client.query<{ total: string }>('SELECT count(*) AS total FROM hms.audit_records WHERE tenant_id = $1', [u.tenantId]);
         const rowsRes = await client.query(
-          `SELECT * FROM hms.audit_records ORDER BY at DESC, id DESC LIMIT $1 OFFSET $2`,
-          [pageSize, offset],
+          `SELECT * FROM hms.audit_records WHERE tenant_id = $1 ORDER BY at DESC, id DESC LIMIT $2 OFFSET $3`,
+          [u.tenantId, pageSize, offset],
         );
         return { records: rowsRes.rows, total: Number(countRes.rows[0]?.total || 0), page, pageSize };
       },

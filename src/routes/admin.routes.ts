@@ -434,4 +434,39 @@ router.post('/users', async (req: AuthRequest, res: Response) => {
   }
 });
 
+router.post('/users/:id/reset-password', async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.user!;
+    const newPassword = String(req.body?.password || '').trim();
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    if (!newPassword || newPassword.length < 4) {
+      return res.status(400).json({ error: 'Password must be at least 4 characters' });
+    }
+    const hash = await bcrypt.hash(newPassword, 10);
+    await withTenantTx({ tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId }, async (c) => {
+      if (UUID_RE.test(String(req.params.id))) {
+        await c.query(
+          `UPDATE hms.app_users au
+           SET password_hash = $1, updated_at = now()
+           FROM hms.tenant_memberships tm
+           WHERE tm.user_id = au.id AND tm.tenant_id = $2 AND tm.id = $3`,
+          [hash, u.tenantId, req.params.id],
+        );
+      } else if (email) {
+        await c.query(
+          `UPDATE hms.app_users au
+           SET password_hash = $1, updated_at = now()
+           FROM hms.tenant_memberships tm
+           WHERE tm.user_id = au.id AND tm.tenant_id = $2 AND au.email = $3`,
+          [hash, u.tenantId, email],
+        );
+      }
+    });
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('[Admin] POST /users/:id/reset-password error:', err);
+    return res.status(500).json({ error: 'Failed to reset password' });
+  }
+});
+
 export default router;
