@@ -259,6 +259,19 @@ router.post('/tenants', requireSuperAdmin, async (req: Request, res: Response) =
         ],
       );
 
+      await client.query(
+        `INSERT INTO hms.branches (tenant_id, code, name, is_default, address, city, state, pincode, phone, status)
+         VALUES ($1, 'MAIN', 'Main Campus', true, $2, $3, $4, $5, $6, 'active')`,
+        [
+          tenantId,
+          b.address1 || '',
+          b.city || '',
+          b.state || 'Maharashtra',
+          b.pincode || '',
+          b.contactPhone || null,
+        ],
+      );
+
       const services = (b.services ?? {}) as Record<string, unknown>;
       for (const mk of MODULE_KEYS) {
         await client.query(

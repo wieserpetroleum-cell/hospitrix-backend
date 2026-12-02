@@ -254,9 +254,14 @@ router.post('/wards', async (req: AuthRequest, res: Response) => {
         );
         if (r.rows[0]) return r.rows[0].id;
       }
+      const br = await c.query<{ id: string }>(
+        `SELECT id FROM hms.branches WHERE deleted_at IS NULL ORDER BY is_default DESC, created_at ASC LIMIT 1`,
+      );
+      const branchId = br.rows[0]?.id;
+      if (!branchId) throw new Error('Default branch not found');
       const r = await c.query(
-        `INSERT INTO hms.wards (tenant_id, name, floor, gender, status) VALUES ($1,$2,$3,$4,$5) RETURNING id`,
-        [u.tenantId, b.name, String(b.floor ?? 1), b.gender || 'mixed', b.status || 'active'],
+        `INSERT INTO hms.wards (tenant_id, branch_id, name, floor, gender, status) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
+        [u.tenantId, branchId, b.name, String(b.floor ?? 1), b.gender || 'mixed', b.status || 'active'],
       );
       return r.rows[0].id;
     });
@@ -331,10 +336,15 @@ router.post('/beds', async (req: AuthRequest, res: Response) => {
       if (cap && cap.bed_count > 0 && Number(cap.used) >= cap.bed_count) {
         throw Object.assign(new Error(`Bed capacity limit (${cap.bed_count}) reached`), { status: 400 });
       }
+      const br = await c.query<{ id: string }>(
+        `SELECT id FROM hms.branches WHERE deleted_at IS NULL ORDER BY is_default DESC, created_at ASC LIMIT 1`,
+      );
+      const branchId = br.rows[0]?.id;
+      if (!branchId) throw new Error('Default branch not found');
       const r = await c.query(
-        `INSERT INTO hms.ward_beds (tenant_id, ward_id, category_id, bed_number, daily_rate, equipment, active)
-         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-        [u.tenantId, b.wardId, b.categoryId, b.bedNumber, Number(b.dailyRate ?? 0), b.equipment || [], b.active ?? true],
+        `INSERT INTO hms.ward_beds (tenant_id, branch_id, ward_id, category_id, bed_number, daily_rate, equipment, active)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
+        [u.tenantId, branchId, b.wardId, b.categoryId, b.bedNumber, Number(b.dailyRate ?? 0), b.equipment || [], b.active ?? true],
       );
       return r.rows[0].id;
     });
