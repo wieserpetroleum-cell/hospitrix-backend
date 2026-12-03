@@ -234,13 +234,36 @@ export const createPatient = async (req: AuthRequest, res: Response) => {
 export const updatePatient = async (req: AuthRequest, res: Response) => {
   try {
     const u = req.user!;
-    const uid = req.params.uid;
-    const { firstName, middleName, lastName, mobile, address1, city, state, pincode, regularize } = req.body;
+    const uidOrId = req.params.uid;
+    const rawName = String(req.body?.name || '').trim();
+    const {
+      firstName: bodyFirstName,
+      middleName,
+      lastName: bodyLastName,
+      sex,
+      dob,
+      bloodGroup,
+      mobile,
+      email,
+      address1,
+      city,
+      state,
+      pincode,
+      regularize,
+      regularizationPending,
+    } = req.body;
+    const firstName = bodyFirstName ?? (rawName ? rawName.split(/\s+/)[0] : undefined);
+    const lastName = bodyLastName ?? (rawName ? rawName.split(/\s+/).slice(1).join(' ') : undefined);
+    const shouldRegularize = Boolean(regularize) || regularizationPending === false;
 
     const updated = await withTenantTx(
       { tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId },
       async (client) => {
-        const existingRes = await client.query('SELECT * FROM hms.patients WHERE tenant_id = $1 AND uid = $2 AND deleted_at IS NULL', [u.tenantId, uid]);
+        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(uidOrId);
+        const existingRes = await client.query(
+          `SELECT * FROM hms.patients WHERE tenant_id = $1 AND ${isUuid ? 'id = $2::uuid' : 'uid = $2'} AND deleted_at IS NULL`,
+          [u.tenantId, uidOrId],
+        );
         const existing = existingRes.rows[0];
         if (!existing) return null;
 
@@ -248,6 +271,10 @@ export const updatePatient = async (req: AuthRequest, res: Response) => {
         const nextMid = middleName ?? existing.middle_name;
         const nextLast = lastName ?? existing.last_name;
         const fullName = [nextFirst, nextMid, nextLast].filter(Boolean).join(' ').trim();
+        const VALID_BLOOD_GROUPS = new Set(['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-']);
+        const nextBlood = bloodGroup !== undefined
+          ? (VALID_BLOOD_GROUPS.has(String(bloodGroup).trim()) ? String(bloodGroup).trim() : null)
+          : null;
 
         const resUpd = await client.query(
           `UPDATE hms.patients
@@ -255,20 +282,25 @@ export const updatePatient = async (req: AuthRequest, res: Response) => {
                middle_name = $2,
                last_name = $3,
                full_name = $4,
-               mobile = COALESCE($5, mobile),
-               address1 = COALESCE($6, address1),
-               city = COALESCE($7, city),
-               state = COALESCE($8, state),
-               pincode = COALESCE($9, pincode),
-               regularization_pending = CASE WHEN $10 THEN false ELSE regularization_pending END,
-               regularized_at = CASE WHEN $10 THEN now() ELSE regularized_at END,
-               regularized_by = CASE WHEN $10 THEN $11 ELSE regularized_by END
-           WHERE id = $12
+               sex = COALESCE($5, sex),
+               dob = COALESCE($6, dob),
+               blood_group = COALESCE($7, blood_group),
+               mobile = COALESCE($8, mobile),
+               email = COALESCE($9, email),
+               address1 = COALESCE($10, address1),
+               city = COALESCE($11, city),
+               state = COALESCE($12, state),
+               pincode = COALESCE($13, pincode),
+               regularization_pending = CASE WHEN $14 THEN false ELSE regularization_pending END,
+               regularized_at = CASE WHEN $14 THEN now() ELSE regularized_at END,
+               regularized_by = CASE WHEN $14 THEN $15 ELSE regularized_by END
+           WHERE id = $16
            RETURNING *`,
           [
             nextFirst, nextMid, nextLast, fullName,
-            mobile ?? null, address1 ?? null, city ?? null, state ?? null, pincode ?? null,
-            Boolean(regularize), u.membershipId, existing.id,
+            sex ?? null, dob ?? null, nextBlood,
+            mobile ?? null, email ?? null, address1 ?? null, city ?? null, state ?? null, pincode ?? null,
+            shouldRegularize, u.membershipId, existing.id,
           ],
         );
 
@@ -277,7 +309,7 @@ export const updatePatient = async (req: AuthRequest, res: Response) => {
             tenant_id, membership_id, user_name_snapshot, acted_as_role,
             action, module, record_type, record_id, patient_name_snapshot, ip
           ) VALUES ($1,$2,$3,$4,'edited','patient','Patient',$5,$6,$7)`,
-          [u.tenantId, u.membershipId, u.name, u.actedAsRole, uid, fullName, req.ip || ''],
+          [u.tenantId, u.membershipId, u.name, u.actedAsRole, existing.uid, fullName, req.ip || ''],
         );
 
         return resUpd.rows[0];
