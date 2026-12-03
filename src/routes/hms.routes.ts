@@ -142,7 +142,8 @@ router.post('/admissions', checkModule('ipd'), requirePermission('ipd', 'create'
       { tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId },
       async (client) => {
         const br = await client.query<{ id: string }>(
-          `SELECT id FROM hms.branches WHERE deleted_at IS NULL ORDER BY is_default DESC, created_at ASC LIMIT 1`,
+          `SELECT id FROM hms.branches WHERE tenant_id = $1 AND deleted_at IS NULL ORDER BY is_default DESC, created_at ASC LIMIT 1`,
+          [u.tenantId],
         );
         const branchId = br.rows[0]?.id;
         if (!branchId) throw new Error('Default branch not found');

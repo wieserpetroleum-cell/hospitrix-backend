@@ -262,7 +262,8 @@ router.post('/wards', async (req: AuthRequest, res: Response) => {
         if (r.rows[0]) return r.rows[0].id;
       }
       const br = await c.query<{ id: string }>(
-        `SELECT id FROM hms.branches WHERE deleted_at IS NULL ORDER BY is_default DESC, created_at ASC LIMIT 1`,
+        `SELECT id FROM hms.branches WHERE tenant_id = $1 AND deleted_at IS NULL ORDER BY is_default DESC, created_at ASC LIMIT 1`,
+        [u.tenantId],
       );
       const branchId = br.rows[0]?.id;
       if (!branchId) throw new Error('Default branch not found');
@@ -344,7 +345,8 @@ router.post('/beds', async (req: AuthRequest, res: Response) => {
         throw Object.assign(new Error(`Bed capacity limit (${cap.bed_count}) reached`), { status: 400 });
       }
       const br = await c.query<{ id: string }>(
-        `SELECT id FROM hms.branches WHERE deleted_at IS NULL ORDER BY is_default DESC, created_at ASC LIMIT 1`,
+        `SELECT id FROM hms.branches WHERE tenant_id = $1 AND deleted_at IS NULL ORDER BY is_default DESC, created_at ASC LIMIT 1`,
+        [u.tenantId],
       );
       const branchId = br.rows[0]?.id;
       if (!branchId) throw new Error('Default branch not found');
