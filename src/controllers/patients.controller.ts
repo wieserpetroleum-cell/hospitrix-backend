@@ -1,4 +1,5 @@
 import { Response } from 'express';
+import crypto from 'crypto';
 import { AuthRequest } from '../middleware/auth';
 import { withTenantTx } from '../config/database';
 
@@ -47,10 +48,24 @@ export const getPatients = async (req: AuthRequest, res: Response) => {
 
         params.push(pageSize, offset);
         const listRes = await client.query(
-          `SELECT p.id, p.uid, p.first_name, p.last_name, p.full_name, p.sex, p.dob,
-                  p.blood_group, p.mobile, p.email, p.registration_type, p.is_emergency,
-                  p.regularization_pending, p.registered_at
+          `SELECT p.id, p.uid, p.title, p.first_name, p.last_name, p.full_name, p.sex, p.dob,
+                  p.blood_group, p.marital_status, p.mobile, p.email,
+                  p.address1, p.address2, p.city, p.state, p.pincode,
+                  p.registration_type, p.is_emergency,
+                  p.regularization_pending, p.registered_at,
+                  pi.id_type, pi.last4 AS id_last4,
+                  pc.contact_name AS emergency_name, pc.relation AS emergency_relation, pc.phone AS emergency_phone
            FROM hms.patients p
+           LEFT JOIN LATERAL (
+             SELECT id_type, last4 FROM hms.patient_identifiers
+             WHERE tenant_id = p.tenant_id AND patient_id = p.id
+             ORDER BY created_at DESC LIMIT 1
+           ) pi ON true
+           LEFT JOIN LATERAL (
+             SELECT contact_name, relation, phone FROM hms.patient_contacts
+             WHERE tenant_id = p.tenant_id AND patient_id = p.id
+             ORDER BY is_primary DESC LIMIT 1
+           ) pc ON true
            WHERE ${whereSql}
            ORDER BY p.registered_at DESC, p.id DESC
            LIMIT $${params.length - 1} OFFSET $${params.length}`,
@@ -153,6 +168,11 @@ export const createPatient = async (req: AuthRequest, res: Response) => {
       city,
       state,
       pincode,
+      idType,
+      idNumber,
+      emergencyName,
+      emergencyRelation,
+      emergencyPhone,
       registrationType = 'OPD',
       isEmergency = Boolean(req.body?.emergency),
     } = req.body;
@@ -213,6 +233,23 @@ export const createPatient = async (req: AuthRequest, res: Response) => {
         );
 
         const patient = insertRes.rows[0];
+        if (idNumber && String(idNumber).trim()) {
+          const cleanId = String(idNumber).trim();
+          const last4 = cleanId.slice(-4);
+          const idHash = crypto.createHash('sha256').update(cleanId).digest('hex');
+          await client.query(
+            `INSERT INTO hms.patient_identifiers (tenant_id, patient_id, id_type, last4, id_hash)
+             VALUES ($1, $2, $3, $4, $5)`,
+            [u.tenantId, patient.id, idType || 'Aadhaar', last4, idHash],
+          );
+        }
+        if (emergencyName && String(emergencyName).trim()) {
+          await client.query(
+            `INSERT INTO hms.patient_contacts (tenant_id, patient_id, contact_name, relation, phone, is_primary)
+             VALUES ($1, $2, $3, $4, $5, true)`,
+            [u.tenantId, patient.id, String(emergencyName).trim(), emergencyRelation || 'Family', emergencyPhone || ''],
+          );
+        }
         await client.query(
           `INSERT INTO hms.audit_records (
             tenant_id, membership_id, user_name_snapshot, acted_as_role,
