@@ -237,10 +237,14 @@ export const createPatient = async (req: AuthRequest, res: Response) => {
           const cleanId = String(idNumber).trim();
           const last4 = cleanId.slice(-4);
           const idHash = crypto.createHash('sha256').update(cleanId).digest('hex');
+          const VALID_ID_TYPES = new Set(['aadhaar', 'pan', 'passport', 'driving_license', 'voter_id', 'abha', 'other']);
+          const normalizedIdType = VALID_ID_TYPES.has(String(idType || 'aadhaar').trim().toLowerCase())
+            ? String(idType || 'aadhaar').trim().toLowerCase()
+            : 'other';
           await client.query(
             `INSERT INTO hms.patient_identifiers (tenant_id, patient_id, id_type, last4, id_hash)
              VALUES ($1, $2, $3, $4, $5)`,
-            [u.tenantId, patient.id, idType || 'Aadhaar', last4, idHash],
+            [u.tenantId, patient.id, normalizedIdType, last4, idHash],
           );
         }
         if (emergencyName && String(emergencyName).trim()) {
@@ -350,6 +354,10 @@ export const updatePatient = async (req: AuthRequest, res: Response) => {
           const cleanId = String(idNumber).trim();
           const last4 = cleanId.slice(-4);
           const idHash = crypto.createHash('sha256').update(cleanId).digest('hex');
+          const VALID_ID_TYPES = new Set(['aadhaar', 'pan', 'passport', 'driving_license', 'voter_id', 'abha', 'other']);
+          const normalizedIdType = VALID_ID_TYPES.has(String(idType || 'aadhaar').trim().toLowerCase())
+            ? String(idType || 'aadhaar').trim().toLowerCase()
+            : 'other';
           const exId = await client.query(
             `SELECT id FROM hms.patient_identifiers WHERE tenant_id = $1 AND patient_id = $2 LIMIT 1`,
             [u.tenantId, existing.id],
@@ -357,12 +365,12 @@ export const updatePatient = async (req: AuthRequest, res: Response) => {
           if (exId.rows[0]) {
             await client.query(
               `UPDATE hms.patient_identifiers SET id_type = $1, last4 = $2, id_hash = $3 WHERE id = $4`,
-              [idType || 'Aadhaar', last4, idHash, exId.rows[0].id],
+              [normalizedIdType, last4, idHash, exId.rows[0].id],
             );
           } else {
             await client.query(
               `INSERT INTO hms.patient_identifiers (tenant_id, patient_id, id_type, last4, id_hash) VALUES ($1, $2, $3, $4, $5)`,
-              [u.tenantId, existing.id, idType || 'Aadhaar', last4, idHash],
+              [u.tenantId, existing.id, normalizedIdType, last4, idHash],
             );
           }
         }
