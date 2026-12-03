@@ -286,6 +286,11 @@ export const updatePatient = async (req: AuthRequest, res: Response) => {
       city,
       state,
       pincode,
+      idType,
+      idNumber,
+      emergencyName,
+      emergencyRelation,
+      emergencyPhone,
       regularize,
       regularizationPending,
     } = req.body;
@@ -340,6 +345,44 @@ export const updatePatient = async (req: AuthRequest, res: Response) => {
             shouldRegularize, u.membershipId, existing.id,
           ],
         );
+
+        if (idNumber && String(idNumber).trim()) {
+          const cleanId = String(idNumber).trim();
+          const last4 = cleanId.slice(-4);
+          const idHash = crypto.createHash('sha256').update(cleanId).digest('hex');
+          const exId = await client.query(
+            `SELECT id FROM hms.patient_identifiers WHERE tenant_id = $1 AND patient_id = $2 LIMIT 1`,
+            [u.tenantId, existing.id],
+          );
+          if (exId.rows[0]) {
+            await client.query(
+              `UPDATE hms.patient_identifiers SET id_type = $1, last4 = $2, id_hash = $3 WHERE id = $4`,
+              [idType || 'Aadhaar', last4, idHash, exId.rows[0].id],
+            );
+          } else {
+            await client.query(
+              `INSERT INTO hms.patient_identifiers (tenant_id, patient_id, id_type, last4, id_hash) VALUES ($1, $2, $3, $4, $5)`,
+              [u.tenantId, existing.id, idType || 'Aadhaar', last4, idHash],
+            );
+          }
+        }
+        if (emergencyName && String(emergencyName).trim()) {
+          const exContact = await client.query(
+            `SELECT id FROM hms.patient_contacts WHERE tenant_id = $1 AND patient_id = $2 ORDER BY is_primary DESC LIMIT 1`,
+            [u.tenantId, existing.id],
+          );
+          if (exContact.rows[0]) {
+            await client.query(
+              `UPDATE hms.patient_contacts SET contact_name = $1, relation = $2, phone = $3 WHERE id = $4`,
+              [String(emergencyName).trim(), emergencyRelation || 'Family', emergencyPhone || '', exContact.rows[0].id],
+            );
+          } else {
+            await client.query(
+              `INSERT INTO hms.patient_contacts (tenant_id, patient_id, contact_name, relation, phone, is_primary) VALUES ($1, $2, $3, $4, $5, true)`,
+              [u.tenantId, existing.id, String(emergencyName).trim(), emergencyRelation || 'Family', emergencyPhone || ''],
+            );
+          }
+        }
 
         await client.query(
           `INSERT INTO hms.audit_records (
