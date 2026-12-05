@@ -11,6 +11,10 @@ import patientsRoutes from './routes/patients.routes';
 import hmsRoutes from './routes/hms.routes';
 import superadminRoutes from './routes/superadmin.routes';
 import adminRoutes from './routes/admin.routes';
+import clinicalRoutes from './routes/clinical.routes';
+import pharmacyRoutes from './routes/pharmacy.routes';
+import radiologyRoutes from './routes/radiology.routes';
+import billingRoutes from './routes/billing.routes';
 
 const app = express();
 
@@ -64,6 +68,10 @@ app.use('/api/v1/auth', authRoutes);
 app.use('/api/v1/patients', patientsRoutes);
 app.use('/api/v1/superadmin', superadminRoutes);
 app.use('/api/v1/admin', adminRoutes);
+app.use('/api/v1/pharmacy', pharmacyRoutes);
+app.use('/api/v1/radiology', radiologyRoutes);
+app.use('/api/v1/billing', billingRoutes);
+app.use('/api/v1', clinicalRoutes);
 app.use('/api/v1', hmsRoutes);
 
 // ─── 404 HANDLER ──────────────────────────────────────

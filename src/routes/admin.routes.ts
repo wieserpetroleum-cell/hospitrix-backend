@@ -522,4 +522,83 @@ router.post('/users/:id/reset-password', async (req: AuthRequest, res: Response)
   }
 });
 
+router.post('/roles', async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.user!;
+    const b = req.body ?? {};
+    const name = String(b.name || '').trim();
+    if (!name) return res.status(400).json({ error: 'Role name is required' });
+    const key = String(b.id || name).toLowerCase().replace(/^r_/, '').replace(/[^a-z0-9_]/g, '_') || `custom_${Date.now()}`;
+    const savedId = await withTenantTx({ tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId }, async (c) => {
+      const existing = await c.query<{ id: string }>(
+        `SELECT id FROM hms.roles WHERE tenant_id = $1 AND key = $2 AND deleted_at IS NULL LIMIT 1`,
+        [u.tenantId, key],
+      );
+      let roleId: string;
+      if (existing.rows[0]) {
+        roleId = existing.rows[0].id;
+        await c.query(`UPDATE hms.roles SET name = $2, updated_at = now() WHERE id = $1`, [roleId, name]);
+      } else {
+        const ins = await c.query<{ id: string }>(
+          `INSERT INTO hms.roles (tenant_id, key, name, is_system) VALUES ($1, $2, $3, false) RETURNING id`,
+          [u.tenantId, key, name],
+        );
+        roleId = ins.rows[0].id;
+      }
+
+      if (b.permissions && typeof b.permissions === 'object') {
+        await c.query(`DELETE FROM hms.role_permissions WHERE tenant_id = $1 AND role_id = $2`, [u.tenantId, roleId]);
+        for (const [mod, actions] of Object.entries(b.permissions as Record<string, Record<string, boolean>>)) {
+          if (!actions || typeof actions !== 'object') continue;
+          for (const [act, allowed] of Object.entries(actions)) {
+            if (allowed) {
+              await c.query(
+                `INSERT INTO hms.role_permissions (tenant_id, role_id, module, action) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
+                [u.tenantId, roleId, mod, act],
+              );
+            }
+          }
+        }
+      }
+      return roleId;
+    });
+    return res.json({ id: savedId });
+  } catch (err) {
+    console.error('[Admin] POST /roles error:', err);
+    return res.status(500).json({ error: 'Failed to save role' });
+  }
+});
+
+router.post('/audit', async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.user!;
+    const b = req.body ?? {};
+    await withTenantTx({ tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId }, async (c) => {
+      await c.query(
+        `INSERT INTO hms.audit_records
+         (tenant_id, membership_id, user_name_snapshot, acted_as_role, action, module, record_type, record_id, patient_name_snapshot, before_json, after_json, ip)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+        [
+          u.tenantId,
+          u.membershipId,
+          String(b.userName || u.name || 'Staff'),
+          String(b.actedAsRole || u.actedAsRole || 'admin'),
+          String(b.action || 'edited'),
+          String(b.module || 'admin'),
+          String(b.recordType || 'Record'),
+          String(b.recordId || 'local'),
+          b.patientName || null,
+          b.beforeJson ? JSON.stringify(b.beforeJson) : null,
+          b.afterJson ? JSON.stringify(b.afterJson) : null,
+          req.ip || 'web',
+        ],
+      );
+    });
+    return res.status(201).json({ ok: true });
+  } catch (err) {
+    console.error('[Admin] POST /audit error:', err);
+    return res.status(500).json({ error: 'Failed to write audit log' });
+  }
+});
+
 export default router;
