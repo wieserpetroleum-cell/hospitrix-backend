@@ -8,6 +8,52 @@ router.use(authenticate);
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+router.put('/hospital', async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.user!;
+    const b = req.body ?? {};
+    const cleanUidPrefix = b.uidPrefix
+      ? String(b.uidPrefix).toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 8)
+      : null;
+    await withTenantTx({ tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId }, async (c) => {
+      await c.query(
+        `UPDATE hms.hospital_profiles
+         SET legal_name = COALESCE($2, legal_name),
+             tagline = COALESCE($3, tagline),
+             uid_prefix = COALESCE($4, uid_prefix),
+             invoice_prefix = COALESCE($5, invoice_prefix),
+             gstin = COALESCE($6, gstin),
+             address1 = COALESCE($7, address1),
+             address2 = COALESCE($8, address2),
+             city = COALESCE($9, city),
+             state = COALESCE($10, state),
+             pincode = COALESCE($11, pincode),
+             updated_at = now(),
+             updated_by = $12
+         WHERE tenant_id = $1`,
+        [
+          u.tenantId,
+          b.name ?? b.legalName ?? null,
+          b.tagline ?? null,
+          cleanUidPrefix,
+          b.invoicePrefix ?? null,
+          b.gstin ?? null,
+          b.address1 ?? null,
+          b.address2 ?? null,
+          b.city ?? null,
+          b.state ?? null,
+          b.pincode ?? null,
+          u.userId,
+        ],
+      );
+    });
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('[Admin] PUT /hospital error:', err);
+    return res.status(500).json({ error: 'Failed to update hospital profile' });
+  }
+});
+
 router.get('/workspace', async (req: AuthRequest, res: Response) => {
   try {
     const u = req.user!;
@@ -83,8 +129,8 @@ router.get('/workspace', async (req: AuthRequest, res: Response) => {
             email: d.email || undefined,
             revenueShareModel: d.revenue_share_model || 'pct-opd',
             revenueSharePct: Number(d.revenue_share_pct ?? 30),
-            isRadiologist: false,
-            isPathologist: false,
+            isRadiologist: Boolean(d.schedule?.isRadiologist),
+            isPathologist: Boolean(d.schedule?.isPathologist),
             status: d.status || 'active',
             schedule: d.schedule || {
               daysActive: [1, 2, 3, 4, 5],
@@ -198,6 +244,11 @@ router.post('/doctors', async (req: AuthRequest, res: Response) => {
     const id = UUID_RE.test(String(b.id || '')) ? String(b.id) : null;
     const deptId = UUID_RE.test(String(b.departmentId || '')) ? b.departmentId : null;
     const saved = await withTenantTx({ tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId }, async (c) => {
+      const schedulePayload = {
+        ...(b.schedule || {}),
+        isRadiologist: Boolean(b.isRadiologist),
+        isPathologist: Boolean(b.isPathologist),
+      };
       if (id) {
         const r = await c.query(
           `UPDATE hms.doctor_profiles
@@ -209,7 +260,7 @@ router.post('/doctors', async (req: AuthRequest, res: Response) => {
             id, b.firstName, b.lastName || '', b.speciality || '', deptId, b.type || 'full-time',
             b.mciNumber || '', b.mciExpiry || null, b.qualification || '', b.mobile || null, b.email || null,
             b.revenueShareModel || 'pct-opd', Number(b.revenueSharePct ?? 30), b.status || 'active',
-            JSON.stringify(b.schedule || {}), JSON.stringify(b.leaves || []),
+            JSON.stringify(schedulePayload), JSON.stringify(b.leaves || []),
           ],
         );
         if (r.rows[0]) return r.rows[0].id;
@@ -223,7 +274,7 @@ router.post('/doctors', async (req: AuthRequest, res: Response) => {
           u.tenantId, deptId, b.firstName, b.lastName || '', b.speciality || '', b.type || 'full-time',
           b.mciNumber || '', b.mciExpiry || null, b.qualification || '', b.mobile || null, b.email || null,
           b.revenueShareModel || 'pct-opd', Number(b.revenueSharePct ?? 30), b.status || 'active',
-          JSON.stringify(b.schedule || {}), JSON.stringify(b.leaves || []),
+          JSON.stringify(schedulePayload), JSON.stringify(b.leaves || []),
         ],
       );
       return r.rows[0].id;
