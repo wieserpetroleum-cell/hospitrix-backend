@@ -55,14 +55,15 @@ router.get('/appointments/workspace', async (req: AuthRequest, res: Response) =>
     const u = req.user!;
     const rows = await withTenantTx({ tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId }, async (c) => {
       const r = await c.query(
-        `SELECT a.id, a.patient_id, p.uid AS patient_uid, p.full_name AS patient_name,
-                a.doctor_id, COALESCE('Dr. ' || dp.first_name || ' ' || dp.last_name, 'Doctor') AS doctor,
+        `SELECT a.id, a.patient_id AS "patientId", p.uid AS "patientUid", p.full_name AS "patientName",
+                COALESCE('Dr. ' || dp.first_name || ' ' || dp.last_name, 'Doctor') AS doctor,
                 COALESCE(d.name, 'General Medicine') AS department,
                 COALESCE(a.room, 'OPD-1') AS room,
                 to_char(a.appt_start AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') AS date,
                 to_char(a.appt_start AT TIME ZONE 'Asia/Kolkata', 'HH24:MI') AS time,
                 a.status, a.visit_type AS type, a.complaint, a.is_emergency AS emergency,
-                a.cancel_reason, a.checked_in_at, a.ready_at, a.started_at, a.completed_at
+                a.cancel_reason AS "cancelReason", a.checked_in_at AS "checkedInAt",
+                a.ready_at AS "readyAt", a.started_at AS "startedAt", a.completed_at AS "completedAt"
          FROM hms.appointments a
          JOIN hms.patients p ON p.tenant_id = a.tenant_id AND p.id = a.patient_id
          LEFT JOIN hms.doctor_profiles dp ON dp.tenant_id = a.tenant_id AND dp.id = a.doctor_id
@@ -181,7 +182,25 @@ router.get('/consultations/workspace', async (req: AuthRequest, res: Response) =
          ORDER BY co.created_at DESC`,
         [u.tenantId],
       );
-      return r.rows;
+      return r.rows.map((co) => ({
+        id: co.id,
+        appointmentId: co.appointment_id,
+        patientUid: co.patient_uid,
+        patientName: co.patient_name,
+        doctor: co.doctor,
+        date: co.created_at,
+        vitals: {},
+        chiefComplaints: Array.isArray(co.chief_complaints) ? co.chief_complaints : [],
+        hpi: co.hpi || undefined,
+        exam: co.exam || undefined,
+        diagnoses: [],
+        rx: [],
+        advice: co.advice || undefined,
+        followUpDays: co.follow_up_days ?? undefined,
+        labOrders: co.lab_instructions || undefined,
+        status: co.status === 'signed' ? 'completed' : 'draft',
+        signedAt: co.signed_at || undefined,
+      }));
     });
     return res.json({ consultations: rows });
   } catch (err) {
@@ -286,7 +305,47 @@ router.get('/ipd/workspace', async (req: AuthRequest, res: Response) => {
           [u.tenantId],
         ),
       ]);
-      return { vitals: vitals.rows, notes: notes.rows, rounds: rounds.rows, io: io.rows };
+      return {
+        vitals: vitals.rows.map((v) => ({
+          id: v.id,
+          admissionId: v.admission_id,
+          recordedAt: v.recorded_at,
+          recordedBy: 'Nurse',
+          bp: v.bp_systolic && v.bp_diastolic ? `${v.bp_systolic}/${v.bp_diastolic}` : undefined,
+          pulse: v.pulse !== null ? Number(v.pulse) : undefined,
+          temp: v.temp_c !== null ? Number(v.temp_c) : undefined,
+          spo2: v.spo2 !== null ? Number(v.spo2) : undefined,
+          respRate: v.rr !== null ? Number(v.rr) : undefined,
+          painScore: v.pain_score !== null ? Number(v.pain_score) : undefined,
+        })),
+        notes: notes.rows.map((n) => ({
+          id: n.id,
+          admissionId: n.admission_id,
+          at: n.noted_at,
+          by: 'Nurse',
+          category: ['observation', 'medication', 'procedure', 'handover'].includes(n.shift) ? n.shift : 'observation',
+          text: n.note,
+        })),
+        rounds: rounds.rows.map((r) => ({
+          id: r.id,
+          admissionId: r.admission_id,
+          at: r.noted_at,
+          doctor: 'Doctor',
+          subjective: r.subjective || '',
+          objective: r.objective || '',
+          assessment: r.assessment || '',
+          plan: r.plan || '',
+        })),
+        io: io.rows.map((row) => ({
+          id: row.id,
+          admissionId: row.admission_id,
+          at: row.recorded_at,
+          type: row.io_type === 'output' ? 'output' : 'intake',
+          source: row.source || 'Oral',
+          volumeMl: Number(row.volume_ml),
+          by: 'Nurse',
+        })),
+      };
     });
     return res.json(data);
   } catch (err) {
@@ -304,15 +363,18 @@ router.post('/ipd/:admissionId/vitals', async (req: AuthRequest, res: Response) 
     await withTenantTx({ tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId }, async (c) => {
       const adm = await c.query(`SELECT patient_id FROM hms.admissions WHERE tenant_id = $1 AND id = $2::uuid`, [u.tenantId, admId]);
       if (!adm.rows[0]) throw new Error('Admission not found');
+      const bpParts = typeof b.bp === 'string' ? b.bp.split('/').map((x: string) => Number(x.trim())) : [];
+      const bpSys = b.bpSys ? Number(b.bpSys) : bpParts[0] || null;
+      const bpDia = b.bpDia ? Number(b.bpDia) : bpParts[1] || null;
       await c.query(
         `INSERT INTO hms.vital_signs (tenant_id, patient_id, admission_id, recorded_by, bp_systolic, bp_diastolic, pulse, temp_c, spo2, rr, pain_score)
          VALUES ($1,$2,$3::uuid,$4,$5,$6,$7,$8,$9,$10,$11)`,
         [
           u.tenantId, adm.rows[0].patient_id, admId, u.membershipId,
-          b.bpSys ? Number(b.bpSys) : null, b.bpDia ? Number(b.bpDia) : null,
+          bpSys, bpDia,
           b.pulse ? Number(b.pulse) : null, b.temp ? Number(b.temp) : null,
-          b.spo2 ? Number(b.spo2) : null, b.rr ? Number(b.rr) : null,
-          b.pain ? Number(b.pain) : null,
+          b.spo2 ? Number(b.spo2) : null, (b.respRate ?? b.rr) ? Number(b.respRate ?? b.rr) : null,
+          (b.painScore ?? b.pain) !== undefined ? Number(b.painScore ?? b.pain) : null,
         ],
       );
     });

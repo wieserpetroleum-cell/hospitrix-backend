@@ -569,6 +569,31 @@ router.post('/roles', async (req: AuthRequest, res: Response) => {
   }
 });
 
+router.get('/audit', async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.user!;
+    const rows = await withTenantTx({ tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId }, async (c) => {
+      const r = await c.query(
+        `SELECT id, created_at AS at, membership_id AS "userId", user_name_snapshot AS "userName",
+                acted_as_role AS role, acted_as_role AS "actedAsRole", action, module,
+                record_type AS "recordType", record_id AS "recordId",
+                patient_name_snapshot AS "patientName", ip, 'browser' AS "userAgent",
+                before_json AS "beforeJson", after_json AS "afterJson"
+         FROM hms.audit_records
+         WHERE tenant_id = $1
+         ORDER BY created_at DESC
+         LIMIT 200`,
+        [u.tenantId],
+      );
+      return r.rows;
+    });
+    return res.json({ records: rows });
+  } catch (err) {
+    console.error('[Admin] GET /audit error:', err);
+    return res.status(500).json({ error: 'Failed to load audit records' });
+  }
+});
+
 router.post('/audit', async (req: AuthRequest, res: Response) => {
   try {
     const u = req.user!;

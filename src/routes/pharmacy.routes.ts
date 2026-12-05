@@ -88,6 +88,7 @@ router.get('/workspace', async (req: AuthRequest, res: Response) => {
           batchNumber: batches.rows.find((b) => b.id === it.batch_id)?.batch_number || '',
           quantity: Number(it.qty),
           unitPrice: Number(it.unit_price),
+          refundAmount: Number(it.qty) * Number(it.unit_price),
           reason: it.reason,
         });
         itemsByReturn.set(it.return_id, list);
@@ -119,7 +120,10 @@ router.get('/workspace', async (req: AuthRequest, res: Response) => {
           subtotal: Number(s.subtotal),
           taxAmount: Number(s.gst_total),
           grandTotal: Number(s.grand_total),
-          paymentMode: s.payment_mode,
+          paymentMode:
+            s.payment_mode === 'upi' ? 'UPI' :
+            s.payment_mode === 'card' ? 'Card' :
+            s.payment_mode === 'credit_ipd' ? 'Credit' : 'Cash',
           status: s.status,
         })),
         returns: returns.rows.map((r) => ({
