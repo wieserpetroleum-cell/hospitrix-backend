@@ -152,6 +152,19 @@ router.post('/studies/:id/report', async (req: AuthRequest, res: Response) => {
     if (!UUID_RE.test(studyId)) return res.json({ id: null });
     const b = req.body ?? {};
     const saved = await withTenantTx({ tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId }, async (c) => {
+      const stRes = await c.query<{ order_id: string }>(
+        `SELECT order_id FROM hms.radiology_studies WHERE tenant_id = $1 AND id = $2::uuid LIMIT 1`,
+        [u.tenantId, studyId],
+      );
+      const orderId = stRes.rows[0]?.order_id ?? null;
+      const nextOrderStatus = b.verify || b.amendmentReason ? 'verified' : 'reporting';
+      if (orderId) {
+        await c.query(
+          `UPDATE hms.radiology_orders SET status = $2, updated_at = now() WHERE tenant_id = $1 AND id = $3::uuid`,
+          [u.tenantId, nextOrderStatus, orderId],
+        );
+      }
+
       const ex = await c.query<{ id: string; version: number }>(
         `SELECT id, version FROM hms.radiology_reports WHERE tenant_id = $1 AND study_id = $2::uuid ORDER BY version DESC LIMIT 1`,
         [u.tenantId, studyId],

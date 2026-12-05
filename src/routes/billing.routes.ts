@@ -11,7 +11,7 @@ router.get('/workspace', async (req: AuthRequest, res: Response) => {
   try {
     const u = req.user!;
     const data = await withTenantTx({ tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId }, async (c) => {
-      const [invoices, items, tpa] = await Promise.all([
+      const [invoices, items, paymentsRes, tpa] = await Promise.all([
         c.query(
           `SELECT i.id, i.invoice_no, p.uid AS patient_uid, i.patient_name_snapshot, i.source_type, i.source_id,
                   i.admission_id, i.subtotal, i.tax_amount, i.total, i.status, i.created_at,
@@ -24,6 +24,14 @@ router.get('/workspace', async (req: AuthRequest, res: Response) => {
           [u.tenantId],
         ),
         c.query(`SELECT * FROM hms.invoice_items WHERE tenant_id = $1`, [u.tenantId]),
+        c.query(
+          `SELECT pa.invoice_id, pm.id, pm.paid_at, pm.mode, pa.amount, pm.reference, pm.acted_as_role
+           FROM hms.payment_allocations pa
+           JOIN hms.payments pm ON pm.tenant_id = pa.tenant_id AND pm.id = pa.payment_id
+           WHERE pa.tenant_id = $1
+           ORDER BY pm.paid_at ASC`,
+          [u.tenantId],
+        ),
         c.query(
           `SELECT tc.*, p.uid AS patient_uid, p.full_name AS patient_name, i.invoice_no
            FROM hms.tpa_claims tc
@@ -51,6 +59,20 @@ router.get('/workspace', async (req: AuthRequest, res: Response) => {
         itemsByInv.set(it.invoice_id, list);
       }
 
+      const paymentsByInv = new Map<string, any[]>();
+      for (const pm of paymentsRes.rows) {
+        const list = paymentsByInv.get(pm.invoice_id) ?? [];
+        list.push({
+          id: pm.id,
+          at: pm.paid_at,
+          mode: pm.mode,
+          amount: Number(pm.amount),
+          reference: pm.reference || undefined,
+          collectedBy: pm.acted_as_role || 'Billing',
+        });
+        paymentsByInv.set(pm.invoice_id, list);
+      }
+
       return {
         invoices: invoices.rows.map((inv) => ({
           id: inv.id,
@@ -70,7 +92,7 @@ router.get('/workspace', async (req: AuthRequest, res: Response) => {
           balance: Number(inv.balance),
           status: inv.balance <= 0 ? 'paid' : inv.paid_amount > 0 ? 'partial' : 'pending',
           createdAt: inv.created_at,
-          payments: [],
+          payments: paymentsByInv.get(inv.id) ?? [],
           auditLog: [],
         })),
         tpaClaims: tpa.rows.map((tc) => ({
@@ -124,7 +146,7 @@ router.post('/invoices', async (req: AuthRequest, res: Response) => {
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'finalized',now(),$11) RETURNING id`,
         [
           u.tenantId, branchId, invoiceNo, patientId, String(b.patientName || pRes.rows[0].full_name),
-          sourceType, admId, Number(b.subtotal ?? 0), Number(b.taxTotal ?? 0), Number(b.total ?? 0), u.membershipId,
+          sourceType, admId, Number(b.subtotal ?? 0), Number(b.taxAmount ?? b.taxTotal ?? 0), Number(b.total ?? 0), u.membershipId,
         ],
       );
       const invoiceId = invRes.rows[0].id;
@@ -141,20 +163,29 @@ router.post('/invoices', async (req: AuthRequest, res: Response) => {
         );
       }
 
-      if (Number(b.paid ?? 0) > 0) {
-        const payModeRaw = String(b.paymentMode || 'cash').toLowerCase();
+      const incomingPayments = Array.isArray(b.payments) && b.payments.length > 0
+        ? b.payments
+        : Number(b.paid ?? 0) > 0
+          ? [{ amount: Number(b.paid), mode: b.paymentMode || 'cash' }]
+          : [];
+
+      for (let idx = 0; idx < incomingPayments.length; idx++) {
+        const pmt = incomingPayments[idx];
+        const amt = Number(pmt.amount ?? 0);
+        if (amt <= 0) continue;
+        const payModeRaw = String(pmt.mode || b.paymentMode || 'cash').toLowerCase();
         const mode = ['cash', 'upi', 'card', 'bank', 'tpa'].includes(payModeRaw) ? payModeRaw : 'cash';
         const pmtRes = await c.query<{ id: string }>(
-          `INSERT INTO hms.payments (tenant_id, branch_id, patient_id, admission_id, kind, amount, mode, receipt_no, idempotency_key, collected_by, acted_as_role)
-           VALUES ($1,$2,$3,$4,'receipt',$5,$6,$7,$8,$9,$10) RETURNING id`,
+          `INSERT INTO hms.payments (tenant_id, branch_id, patient_id, admission_id, kind, amount, mode, reference, receipt_no, idempotency_key, collected_by, acted_as_role)
+           VALUES ($1,$2,$3,$4,'receipt',$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
           [
-            u.tenantId, branchId, patientId, admId, Number(b.paid), mode,
-            `RCP-${Date.now().toString().slice(-6)}`, `invpay_${invoiceId}`, u.membershipId, u.actedAsRole || 'billing',
+            u.tenantId, branchId, patientId, admId, amt, mode, pmt.reference || null,
+            `RCP-${Date.now().toString().slice(-6)}-${idx + 1}`, `invpay_${invoiceId}_${idx}`, u.membershipId, u.actedAsRole || 'billing',
           ],
         );
         await c.query(
           `INSERT INTO hms.payment_allocations (tenant_id, payment_id, invoice_id, amount) VALUES ($1,$2,$3,$4)`,
-          [u.tenantId, pmtRes.rows[0].id, invoiceId, Number(b.paid)],
+          [u.tenantId, pmtRes.rows[0].id, invoiceId, amt],
         );
       }
 
@@ -164,6 +195,44 @@ router.post('/invoices', async (req: AuthRequest, res: Response) => {
   } catch (err: any) {
     console.error('[Billing] POST /invoices error:', err);
     return res.status(400).json({ error: err?.message || 'Failed to save invoice' });
+  }
+});
+
+router.post('/invoices/:id/payments', async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.user!;
+    const invoiceId = String(req.params.id);
+    if (!UUID_RE.test(invoiceId)) return res.json({ ok: true });
+    const b = req.body ?? {};
+    const amount = Number(b.amount ?? 0);
+    if (amount <= 0) return res.status(400).json({ error: 'Payment amount must be positive' });
+
+    await withTenantTx({ tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId }, async (c) => {
+      const invRes = await c.query<{ branch_id: string; patient_id: string; admission_id: string | null }>(
+        `SELECT branch_id, patient_id, admission_id FROM hms.invoices WHERE tenant_id = $1 AND id = $2::uuid LIMIT 1`,
+        [u.tenantId, invoiceId],
+      );
+      if (!invRes.rows[0]) throw new Error('Invoice not found');
+      const inv = invRes.rows[0];
+      const rawMode = String(b.mode || 'cash').toLowerCase();
+      const mode = ['cash', 'upi', 'card', 'bank', 'tpa'].includes(rawMode) ? rawMode : 'cash';
+      const pmtRes = await c.query<{ id: string }>(
+        `INSERT INTO hms.payments (tenant_id, branch_id, patient_id, admission_id, kind, amount, mode, reference, receipt_no, idempotency_key, collected_by, acted_as_role)
+         VALUES ($1,$2,$3,$4,'receipt',$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
+        [
+          u.tenantId, inv.branch_id, inv.patient_id, inv.admission_id, amount, mode, b.reference || null,
+          `RCP-${Date.now().toString().slice(-6)}`, `invpay_${invoiceId}_${Date.now()}`, u.membershipId, u.actedAsRole || 'billing',
+        ],
+      );
+      await c.query(
+        `INSERT INTO hms.payment_allocations (tenant_id, payment_id, invoice_id, amount) VALUES ($1,$2,$3,$4)`,
+        [u.tenantId, pmtRes.rows[0].id, invoiceId, amount],
+      );
+    });
+    return res.status(201).json({ ok: true });
+  } catch (err: any) {
+    console.error('[Billing] POST /invoices/:id/payments error:', err);
+    return res.status(400).json({ error: err?.message || 'Failed to record payment' });
   }
 });
 

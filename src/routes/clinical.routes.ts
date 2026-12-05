@@ -182,25 +182,29 @@ router.get('/consultations/workspace', async (req: AuthRequest, res: Response) =
          ORDER BY co.created_at DESC`,
         [u.tenantId],
       );
-      return r.rows.map((co) => ({
-        id: co.id,
-        appointmentId: co.appointment_id,
-        patientUid: co.patient_uid,
-        patientName: co.patient_name,
-        doctor: co.doctor,
-        date: co.created_at,
-        vitals: {},
-        chiefComplaints: Array.isArray(co.chief_complaints) ? co.chief_complaints : [],
-        hpi: co.hpi || undefined,
-        exam: co.exam || undefined,
-        diagnoses: [],
-        rx: [],
-        advice: co.advice || undefined,
-        followUpDays: co.follow_up_days ?? undefined,
-        labOrders: co.lab_instructions || undefined,
-        status: co.status === 'signed' ? 'completed' : 'draft',
-        signedAt: co.signed_at || undefined,
-      }));
+      return r.rows.map((co) => {
+        const ex = co.exam && typeof co.exam === 'object' ? co.exam : {};
+        return {
+          id: co.id,
+          appointmentId: co.appointment_id,
+          patientUid: co.patient_uid,
+          patientName: co.patient_name,
+          doctor: co.doctor,
+          date: co.created_at,
+          vitals: ex.vitals && typeof ex.vitals === 'object' ? ex.vitals : {},
+          chiefComplaints: Array.isArray(co.chief_complaints) ? co.chief_complaints : [],
+          hpi: co.hpi || undefined,
+          exam: typeof ex.notes === 'string' ? ex.notes : typeof co.exam === 'string' ? co.exam : undefined,
+          diagnoses: Array.isArray(ex.diagnoses) ? ex.diagnoses : [],
+          rx: Array.isArray(ex.rx) ? ex.rx : [],
+          advice: co.advice || undefined,
+          followUpDays: co.follow_up_days ?? undefined,
+          labOrders: co.lab_instructions || undefined,
+          addendumNotes: Array.isArray(ex.addendumNotes) ? ex.addendumNotes : undefined,
+          status: co.status === 'signed' ? 'completed' : 'draft',
+          signedAt: co.signed_at || undefined,
+        };
+      });
     });
     return res.json({ consultations: rows });
   } catch (err) {
@@ -222,14 +226,21 @@ router.post('/consultations', async (req: AuthRequest, res: Response) => {
       const doctorId = await resolveDoctorId(c, u.tenantId, b.doctor);
       if (!doctorId) throw new Error('Doctor not found');
 
-      const isSigned = b.status === 'signed' || Boolean(b.signedAt);
+      const isSigned = b.status === 'signed' || b.status === 'completed' || Boolean(b.signedAt);
+      const examJson = JSON.stringify({
+        notes: typeof b.exam === 'string' ? b.exam : '',
+        vitals: b.vitals && typeof b.vitals === 'object' ? b.vitals : {},
+        diagnoses: Array.isArray(b.diagnoses) ? b.diagnoses : [],
+        rx: Array.isArray(b.rx) ? b.rx : [],
+        addendumNotes: Array.isArray(b.addendumNotes) ? b.addendumNotes : [],
+      });
       const ex = await c.query(`SELECT id FROM hms.consultations WHERE tenant_id = $1 AND appointment_id = $2::uuid LIMIT 1`, [u.tenantId, apptId]);
       let consultId: string;
       if (ex.rows[0]) {
         consultId = ex.rows[0].id;
         await c.query(
           `UPDATE hms.consultations
-           SET chief_complaints = $2, hpi = $3, exam = $4, advice = $5, follow_up_days = $6,
+           SET chief_complaints = $2, hpi = $3, exam = $4::jsonb, advice = $5, follow_up_days = $6,
                lab_instructions = $7, status = $8,
                signed_by = CASE WHEN $9 THEN $10 ELSE signed_by END,
                signed_at = CASE WHEN $9 THEN COALESCE(signed_at, now()) ELSE signed_at END,
@@ -239,7 +250,7 @@ router.post('/consultations', async (req: AuthRequest, res: Response) => {
             consultId,
             Array.isArray(b.chiefComplaints) ? b.chiefComplaints : [],
             b.hpi || null,
-            b.exam || null,
+            examJson,
             b.advice || null,
             b.followUpDays !== undefined ? Number(b.followUpDays) : null,
             b.labOrders || null,
@@ -252,12 +263,12 @@ router.post('/consultations', async (req: AuthRequest, res: Response) => {
         const ins = await c.query(
           `INSERT INTO hms.consultations
            (tenant_id, appointment_id, patient_id, doctor_id, chief_complaints, hpi, exam, advice, follow_up_days, lab_instructions, status, signed_by, signed_at)
-           VALUES ($1,$2::uuid,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+           VALUES ($1,$2::uuid,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12,$13)
            RETURNING id`,
           [
             u.tenantId, apptId, patientId, doctorId,
             Array.isArray(b.chiefComplaints) ? b.chiefComplaints : [],
-            b.hpi || null, b.exam || null, b.advice || null,
+            b.hpi || null, examJson, b.advice || null,
             b.followUpDays !== undefined ? Number(b.followUpDays) : null,
             b.labOrders || null,
             isSigned ? 'signed' : 'draft',
@@ -318,14 +329,17 @@ router.get('/ipd/workspace', async (req: AuthRequest, res: Response) => {
           respRate: v.rr !== null ? Number(v.rr) : undefined,
           painScore: v.pain_score !== null ? Number(v.pain_score) : undefined,
         })),
-        notes: notes.rows.map((n) => ({
-          id: n.id,
-          admissionId: n.admission_id,
-          at: n.noted_at,
-          by: 'Nurse',
-          category: ['observation', 'medication', 'procedure', 'handover'].includes(n.shift) ? n.shift : 'observation',
-          text: n.note,
-        })),
+        notes: notes.rows.map((n) => {
+          const m = /^\[(observation|medication|procedure|handover)\]\s*(.*)$/s.exec(String(n.note || ''));
+          return {
+            id: n.id,
+            admissionId: n.admission_id,
+            at: n.noted_at,
+            by: 'Nurse',
+            category: m ? m[1] : 'observation',
+            text: m ? m[2] : n.note,
+          };
+        }),
         rounds: rounds.rows.map((r) => ({
           id: r.id,
           admissionId: r.admission_id,
@@ -391,10 +405,23 @@ router.post('/ipd/:admissionId/notes', async (req: AuthRequest, res: Response) =
     if (!UUID_RE.test(admId)) return res.json({ ok: true });
     const b = req.body ?? {};
     await withTenantTx({ tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId }, async (c) => {
+      const hour = new Date().getHours();
+      const shift = ['morning', 'evening', 'night'].includes(String(b.shift))
+        ? String(b.shift)
+        : hour < 14
+          ? 'morning'
+          : hour < 21
+            ? 'evening'
+            : 'night';
+      const cat = ['observation', 'medication', 'procedure', 'handover'].includes(String(b.category))
+        ? String(b.category)
+        : 'observation';
+      const rawText = String(b.text || b.note || '');
+      const noteText = `[${cat}] ${rawText}`;
       await c.query(
         `INSERT INTO hms.ipd_nursing_notes (tenant_id, admission_id, shift, note, author_membership_id)
          VALUES ($1,$2::uuid,$3,$4,$5)`,
-        [u.tenantId, admId, b.category || b.shift || 'morning', String(b.text || b.note || ''), u.membershipId],
+        [u.tenantId, admId, shift, noteText, u.membershipId],
       );
     });
     return res.status(201).json({ ok: true });
@@ -461,6 +488,32 @@ router.patch('/ipd/:admissionId/status', async (req: AuthRequest, res: Response)
     return res.json({ ok: true });
   } catch (err) {
     return res.status(500).json({ error: 'Failed to update admission status' });
+  }
+});
+
+router.post('/ipd/:admissionId/transfer', async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.user!;
+    const admId = String(req.params.admissionId);
+    const bedId = String(req.body?.bedId || '');
+    if (!UUID_RE.test(admId) || !UUID_RE.test(bedId)) return res.json({ ok: true });
+    await withTenantTx({ tenantId: u.tenantId, membershipId: u.membershipId, userId: u.userId }, async (c) => {
+      await c.query(
+        `UPDATE hms.admission_bed_stays
+         SET during = tstzrange(lower(during), now(), '[)')
+         WHERE tenant_id = $1 AND admission_id = $2::uuid AND upper_inf(during)`,
+        [u.tenantId, admId],
+      );
+      await c.query(
+        `INSERT INTO hms.admission_bed_stays (tenant_id, admission_id, bed_id, during, transfer_reason, transferred_by)
+         VALUES ($1, $2::uuid, $3::uuid, tstzrange(now(), 'infinity', '[)'), $4, $5)`,
+        [u.tenantId, admId, bedId, String(req.body?.reason || 'Bed transfer'), u.membershipId],
+      );
+    });
+    return res.json({ ok: true });
+  } catch (err: any) {
+    console.error('[Clinical] POST /ipd/:admissionId/transfer error:', err);
+    return res.status(400).json({ error: err?.message || 'Failed to transfer bed' });
   }
 });
 

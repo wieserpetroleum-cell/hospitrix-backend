@@ -547,11 +547,15 @@ router.post('/roles', async (req: AuthRequest, res: Response) => {
       }
 
       if (b.permissions && typeof b.permissions === 'object') {
+        const ALLOWED_MODS = new Set(['patient', 'appointments', 'opd', 'ipd', 'billing', 'tpa', 'pharmacy', 'radiology', 'notifications', 'admin']);
+        const ALLOWED_ACTS = new Set(['view', 'create', 'edit', 'delete', 'approve', 'export']);
         await c.query(`DELETE FROM hms.role_permissions WHERE tenant_id = $1 AND role_id = $2`, [u.tenantId, roleId]);
-        for (const [mod, actions] of Object.entries(b.permissions as Record<string, Record<string, boolean>>)) {
+        for (const [rawMod, actions] of Object.entries(b.permissions as Record<string, Record<string, boolean>>)) {
           if (!actions || typeof actions !== 'object') continue;
+          const mod = rawMod === 'patients' ? 'patient' : rawMod;
+          if (!ALLOWED_MODS.has(mod)) continue;
           for (const [act, allowed] of Object.entries(actions)) {
-            if (allowed) {
+            if (allowed && ALLOWED_ACTS.has(act)) {
               await c.query(
                 `INSERT INTO hms.role_permissions (tenant_id, role_id, module, action) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
                 [u.tenantId, roleId, mod, act],

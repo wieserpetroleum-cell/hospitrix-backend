@@ -113,11 +113,19 @@ router.get('/admissions', checkModule('ipd'), requirePermission('ipd', 'view'), 
         const countRes = await client.query<{ total: string }>('SELECT count(*) AS total FROM hms.admissions WHERE tenant_id = $1', [u.tenantId]);
         const rowsRes = await client.query(
           `SELECT adm.*, p.uid AS patient_uid, p.full_name AS patient_name,
-                  ds.signed_at AS clinical_signed_at, gp.pass_no AS gate_pass_no, gp.issued_at AS gate_pass_issued_at
+                  ds.signed_at AS clinical_signed_at, gp.pass_no AS gate_pass_no, gp.issued_at AS gate_pass_issued_at,
+                  abs_cur.bed_id, wb.bed_number, w.name AS ward
            FROM hms.admissions adm
            JOIN hms.patients p ON p.tenant_id = adm.tenant_id AND p.id = adm.patient_id
            LEFT JOIN hms.discharge_summaries ds ON ds.tenant_id = adm.tenant_id AND ds.admission_id = adm.id
            LEFT JOIN hms.gate_passes gp ON gp.tenant_id = adm.tenant_id AND gp.admission_id = adm.id
+           LEFT JOIN LATERAL (
+             SELECT bed_id FROM hms.admission_bed_stays
+             WHERE tenant_id = adm.tenant_id AND admission_id = adm.id
+             ORDER BY lower(during) DESC LIMIT 1
+           ) abs_cur ON true
+           LEFT JOIN hms.ward_beds wb ON wb.tenant_id = adm.tenant_id AND wb.id = abs_cur.bed_id
+           LEFT JOIN hms.wards w ON w.tenant_id = adm.tenant_id AND w.id = wb.ward_id
            WHERE adm.tenant_id = $1
            ORDER BY adm.admitted_at DESC
            LIMIT $2 OFFSET $3`,
@@ -175,7 +183,15 @@ router.post('/admissions', checkModule('ipd'), requirePermission('ipd', 'create'
            RETURNING *`,
           [u.tenantId, branchId, admNo, patientId, primaryDoctorId, u.membershipId, String(b.reason || 'Inpatient admission')],
         );
-        return r.rows[0];
+        const createdAdm = r.rows[0];
+        if (b.bedId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(b.bedId))) {
+          await client.query(
+            `INSERT INTO hms.admission_bed_stays (tenant_id, admission_id, bed_id, during, transfer_reason, transferred_by)
+             VALUES ($1, $2, $3::uuid, tstzrange(now(), 'infinity', '[)'), 'Initial admission', $4)`,
+            [u.tenantId, createdAdm.id, String(b.bedId), u.membershipId],
+          );
+        }
+        return createdAdm;
       },
     );
     return res.status(201).json(saved);
