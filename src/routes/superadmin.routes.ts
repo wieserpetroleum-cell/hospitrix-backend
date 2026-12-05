@@ -3,6 +3,7 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { env } from '../config/env';
 import { withSystemTx } from '../config/database';
+import { encryptTempPassword, decryptTempPassword } from '../utils/crypto';
 
 const router = Router();
 
@@ -112,10 +113,13 @@ router.get('/tenants', async (_req: Request, res: Response) => {
         admin_name: string | null;
         admin_email: string | null;
         admin_phone: string | null;
+        admin_temp_password_enc: string | null;
+        admin_password_reset_at: string | null;
       }>(
         `SELECT t.id, t.name, t.subdomain::text, t.status, t.address1, t.address2, t.city, t.state,
                 t.pincode, t.gstin, t.contact_person, t.contact_email::text, t.contact_phone,
                 t.bed_count, t.onboarded_at::text,
+                t.admin_temp_password_enc, t.admin_password_reset_at::text,
                 ts.monthly_fee::text, ts.billing_cycle, ts.payment_terms, ts.payment_status, ts.last_payment_date::text,
                 au.full_name AS admin_name, au.email::text AS admin_email, au.phone AS admin_phone
          FROM hms.tenants t
@@ -150,6 +154,7 @@ router.get('/tenants', async (_req: Request, res: Response) => {
 
       return tRes.rows.map((row) => {
         const mods = modulesByTenant.get(row.id) ?? {};
+        const tempPwd = decryptTempPassword(row.admin_temp_password_enc);
         return {
           id: row.id,
           name: row.name,
@@ -184,6 +189,9 @@ router.get('/tenants', async (_req: Request, res: Response) => {
           paymentTerms: row.payment_terms || 'NEFT / Bank Transfer within 10 days',
           paymentStatus: (row.payment_status as 'paid' | 'pending' | 'overdue') || 'paid',
           lastPaymentDate: row.last_payment_date ? row.last_payment_date.slice(0, 10) : undefined,
+          adminTempPassword: tempPwd ?? undefined,
+          adminPasswordResetAt: row.admin_password_reset_at || undefined,
+          adminPasswordState: tempPwd ? ('temp' as const) : ('custom' as const),
         };
       });
     });
@@ -218,9 +226,10 @@ router.post('/tenants', requireSuperAdmin, async (req: Request, res: Response) =
         throw Object.assign(new Error(`Subdomain "${subdomain}" is already registered`), { status: 409 });
       }
 
+      const tempPwdEnc = encryptTempPassword(rawPassword);
       const tRes = await client.query<{ id: string; onboarded_at: string }>(
-        `INSERT INTO hms.tenants (name, subdomain, status, address1, address2, city, state, pincode, gstin, contact_person, contact_email, contact_phone, bed_count)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        `INSERT INTO hms.tenants (name, subdomain, status, address1, address2, city, state, pincode, gstin, contact_person, contact_email, contact_phone, bed_count, admin_temp_password_enc, admin_password_reset_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, now())
          RETURNING id, onboarded_at::text`,
         [
           name,
@@ -236,6 +245,7 @@ router.post('/tenants', requireSuperAdmin, async (req: Request, res: Response) =
           String(b.contactEmail || adminEmail).trim().toLowerCase(),
           b.contactPhone || adminPhone,
           Number(b.bedCount) || 30,
+          tempPwdEnc,
         ],
       );
       const tenantId = tRes.rows[0].id;
@@ -333,12 +343,13 @@ router.post('/tenants', requireSuperAdmin, async (req: Request, res: Response) =
 
       // Create/link Hospital Admin user & membership
       const uRes = await client.query<{ id: string }>(
-        `INSERT INTO hms.app_users (email, password_hash, full_name, phone, status)
-         VALUES ($1, $2, $3, $4, 'active')
+        `INSERT INTO hms.app_users (email, password_hash, full_name, phone, status, must_change_password)
+         VALUES ($1, $2, $3, $4, 'active', true)
          ON CONFLICT (email) DO UPDATE SET
            password_hash = COALESCE(EXCLUDED.password_hash, hms.app_users.password_hash),
            full_name = EXCLUDED.full_name,
-           phone = COALESCE(NULLIF(EXCLUDED.phone, ''), hms.app_users.phone)
+           phone = COALESCE(NULLIF(EXCLUDED.phone, ''), hms.app_users.phone),
+           must_change_password = true
          RETURNING id`,
         [adminEmail, passwordHash, adminName, adminPhone || null],
       );
@@ -453,15 +464,23 @@ router.patch('/tenants/:id', requireSuperAdmin, async (req: Request, res: Respon
       }
 
       if (b.adminTempPassword) {
-        const hash = await bcrypt.hash(String(b.adminTempPassword), 10);
+        const plain = String(b.adminTempPassword);
+        const hash = await bcrypt.hash(plain, 10);
+        const enc = encryptTempPassword(plain);
         await client.query(
           `UPDATE hms.app_users u
-           SET password_hash = $2, updated_at = now()
+           SET password_hash = $2, must_change_password = true, updated_at = now()
            FROM hms.tenant_memberships tm
            JOIN hms.membership_roles mr ON mr.membership_id = tm.id
            JOIN hms.roles r ON r.id = mr.role_id
            WHERE tm.user_id = u.id AND tm.tenant_id = $1 AND r.key = 'admin'`,
           [tenantId, hash],
+        );
+        await client.query(
+          `UPDATE hms.tenants
+           SET admin_temp_password_enc = $2, admin_password_reset_at = now(), updated_at = now()
+           WHERE id = $1`,
+          [tenantId, enc],
         );
       }
     });

@@ -37,8 +37,9 @@ export const login = async (req: Request, res: Response) => {
         full_name: string;
         password_hash: string | null;
         status: string;
+        must_change_password: boolean;
       }>(
-        `SELECT id, email::text, full_name, password_hash, status
+        `SELECT id, email::text, full_name, password_hash, status, COALESCE(must_change_password, false) AS must_change_password
          FROM hms.app_users
          WHERE email = $1 AND deleted_at IS NULL`,
         [email],
@@ -181,6 +182,7 @@ export const login = async (req: Request, res: Response) => {
         hospitalName: member.tenant_name,
         subdomain: member.subdomain,
         modules: details.modules,
+        mustChangePassword: Boolean(appUser.must_change_password),
       },
     });
   } catch (error) {
@@ -228,4 +230,52 @@ export const getMe = async (req: AuthRequest, res: Response) => {
 
 export const logout = async (_req: AuthRequest, res: Response) => {
   return res.json({ ok: true });
+};
+
+export const changePassword = async (req: AuthRequest, res: Response) => {
+  try {
+    const u = req.user!;
+    const oldPassword = String(req.body?.oldPassword || '');
+    const newPassword = String(req.body?.newPassword || '');
+    if (!oldPassword || newPassword.length < 6) {
+      return res.status(400).json({ error: 'Old password and a new password (min 6 characters) are required' });
+    }
+
+    const result = await withSystemTx(async (client) => {
+      const userRes = await client.query<{ id: string; email: string; password_hash: string | null }>(
+        `SELECT id, email::text, password_hash FROM hms.app_users WHERE id = $1 AND deleted_at IS NULL`,
+        [u.userId],
+      );
+      const row = userRes.rows[0];
+      if (!row) return { error: 'User not found', status: 404 as const };
+
+      const validOld = row.password_hash
+        ? await bcrypt.compare(oldPassword, row.password_hash)
+        : DEMO_PASSWORDS[row.email.toLowerCase()] === oldPassword;
+      if (!validOld) return { error: 'Current password is incorrect', status: 401 as const };
+
+      const newHash = await bcrypt.hash(newPassword, 10);
+      await client.query(
+        `UPDATE hms.app_users SET password_hash = $2, must_change_password = false, updated_at = now() WHERE id = $1`,
+        [u.userId, newHash],
+      );
+
+      // Clear SuperAdmin-visible temporary password once Hospital Admin sets their own password
+      if (u.roles?.includes('admin')) {
+        await client.query(
+          `UPDATE hms.tenants SET admin_temp_password_enc = NULL, updated_at = now() WHERE id = $1`,
+          [u.tenantId],
+        );
+      }
+      return { ok: true };
+    });
+
+    if ('error' in result) {
+      return res.status(result.status).json({ error: result.error });
+    }
+    return res.json({ ok: true });
+  } catch (error) {
+    console.error('changePassword error:', error);
+    return res.status(500).json({ error: 'Failed to update password' });
+  }
 };
